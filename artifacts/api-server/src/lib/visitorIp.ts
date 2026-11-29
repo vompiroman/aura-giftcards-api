@@ -55,10 +55,19 @@ function sameSecret(received: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+// The visitor address set by Vercel. The `routes` proxy that adds the secret
+// sends x-vercel-forwarded-for but no X-Real-IP (seen in production logs on
+// 29 November 2026), so X-Real-IP is never trusted: nothing guarantees Vercel
+// overwrites a value a client sends. The last entry is the one Vercel adds,
+// whether it overwrites the header or appends to a client-supplied value.
+function vercelVisitorAddress(req: Request): string {
+  const entries = headerText(req.headers["x-vercel-forwarded-for"]).split(",");
+  return entries[entries.length - 1].trim();
+}
+
 // Behind Render, req.ip is one of a few shared edge relays, not the visitor.
-// Vercel sends the visitor's public address in X-Real-IP when it proxies to
-// an external origin. That header is trusted only when the request also proves
-// it came through the Vercel route; direct calls to Render keep req.ip.
+// The address Vercel forwards is trusted only when the request also proves it
+// came through the Vercel route; direct calls to Render keep req.ip.
 export function trustedVisitorIp(req: Request): string | null {
   // Surrounding whitespace from a pasted secret must not disable the feature.
   const received = headerText(req.headers[PROXY_SECRET_HEADER]);
@@ -81,7 +90,7 @@ export function trustedVisitorIp(req: Request): string | null {
     return null;
   }
 
-  const ip = headerText(req.headers["x-real-ip"]);
+  const ip = vercelVisitorAddress(req);
   if (!net.isIP(ip)) {
     diagnose("visitor_ip_missing", {
       addressHeaders: ADDRESS_HEADERS.filter(name => req.headers[name] !== undefined),
