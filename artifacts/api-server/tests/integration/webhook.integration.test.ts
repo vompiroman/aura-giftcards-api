@@ -167,6 +167,64 @@ describe("POST /api/webhook", () => {
     }));
   });
 
+  it("alerte l'admin quand SlickPay confirme une facture sans commande", async () => {
+    fromMock.mockReturnValue(orderQueryStub(null));
+
+    const res = await request(app)
+      .post("/api/webhook")
+      .set("x-webhook-secret", WEBHOOK_SECRET)
+      .send(webhookPayload("ORD-supprimee-01"));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ received: true });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(rpcMock).not.toHaveBeenCalled();
+    expect(notifyAdminMock).toHaveBeenCalledTimes(1);
+    expect(notifyAdminMock).toHaveBeenCalledWith(
+      expect.stringContaining("800 DA"),
+      expect.objectContaining({
+        level: "critical",
+        orderId: "ORD-supprimee-01",
+        dedupeKey: "unknown-paid-invoice-INV-ORD-supprimee-01",
+      }),
+    );
+  });
+
+  it("n'expose pas l'identifiant de commande d'un webhook non signé", async () => {
+    fromMock.mockReturnValue(orderQueryStub(null));
+
+    await request(app).post("/api/webhook").send(webhookPayload("ORD-non-signee-01")).expect(200);
+
+    expect(notifyAdminMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ level: "critical", orderId: undefined }),
+    );
+  });
+
+  it("n'alerte pas pour une facture inconnue que SlickPay ne déclare pas payée", async () => {
+    fromMock.mockReturnValue(orderQueryStub(null));
+    vi.stubGlobal("fetch", vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ data: { payment_status: "unpaid", amount: 800 } }),
+    })));
+
+    const res = await request(app).post("/api/webhook").send({ invoice_id: "INV-inconnue" });
+
+    expect(res.status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(notifyAdminMock).not.toHaveBeenCalled();
+  });
+
+  it("n'alerte pas quand une facture inconnue ne peut pas être vérifiée", async () => {
+    fromMock.mockReturnValue(orderQueryStub(null));
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 404, body: null })));
+
+    const res = await request(app).post("/api/webhook").send({ invoice_id: "INV-inconnue" });
+
+    expect(res.status).toBe(200);
+    expect(notifyAdminMock).not.toHaveBeenCalled();
+  });
+
   it("accepte la forme imbriquée de l'identifiant de facture SlickPay", async () => {
     const res = await request(app)
       .post("/api/webhook")

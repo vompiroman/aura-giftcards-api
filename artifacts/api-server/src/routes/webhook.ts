@@ -43,6 +43,30 @@ function webhookMetadata(body: any): Record<string, unknown> {
   return raw && typeof raw === "object" ? raw : {};
 }
 
+// A callback can name an invoice that has no order: an unrelated invoice, a
+// forged request, or a paid invoice whose order no longer exists. Only the
+// last case needs a person, so the provider decides whether to alert.
+async function reportUnknownPaidInvoice(invoiceId: string, orderIdHint: string): Promise<void> {
+  let provider;
+  try {
+    provider = await fetchSlickPayInvoice(invoiceId, 10_000);
+  } catch {
+    console.warn("Webhook: invoice inconnue non vérifiable auprès de SlickPay.");
+    return;
+  }
+  if (provider.state !== "paid") return;
+
+  const reference = invoiceId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
+  const orderId = /^ORD-[A-Za-z0-9-]{6,40}$/.test(orderIdHint) ? orderIdHint : undefined;
+  const amount = provider.amount === null ? "montant inconnu" : `${provider.amount} DA`;
+  await notifyAdmin(
+    `Paiement SlickPay confirmé (${amount}) pour la facture ${reference}, mais aucune commande ne correspond. `
+      + "Retrouver le client et recréer la commande ou le rembourser.",
+    { level: "critical", orderId, dedupeKey: `unknown-paid-invoice-${reference}` },
+  );
+  void recordPaymentFailure("webhook", orderId || reference);
+}
+
 router.post("/webhook", webhookLimiter, async (req, res) => {
   try {
     const receivedSecret = req.headers["x-webhook-secret"]
@@ -109,6 +133,7 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
 
     if (fetchErr || !order) {
       console.warn("Webhook: invoice inconnue");
+      await reportUnknownPaidInvoice(invoiceId, signatureVerified ? orderIdParam : "");
       return res.status(200).json({ received: true });
     }
 
