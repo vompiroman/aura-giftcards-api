@@ -3,13 +3,17 @@ import net from "node:net";
 import type { NextFunction, Request, Response } from "express";
 import { logger } from "./logger";
 
-// Header added by the Vercel route of www.aura-stream.com/api/*. Its value
-// comes from a Vercel environment variable and must equal TRUSTED_PROXY_SECRET.
+// Both headers are set together by the frontend's Vercel middleware
+// (middleware.js) for www.aura-stream.com/api/*. It replaces the incoming
+// headers as a whole, so a visitor cannot supply either one. The secret comes
+// from a Vercel environment variable and must equal TRUSTED_PROXY_SECRET.
 export const PROXY_SECRET_HEADER = "x-aura-proxy-secret";
+export const CLIENT_IP_HEADER = "x-aura-client-ip";
 const MIN_SECRET_LENGTH = 32;
 
 // Header names (never values) reported when the visitor address is missing.
 const ADDRESS_HEADERS = [
+  CLIENT_IP_HEADER,
   "x-real-ip",
   "x-forwarded-for",
   "x-vercel-forwarded-for",
@@ -55,19 +59,17 @@ function sameSecret(received: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-// The visitor address set by Vercel. The `routes` proxy that adds the secret
-// sends x-vercel-forwarded-for but no X-Real-IP (seen in production logs on
-// 29 November 2026), so X-Real-IP is never trusted: nothing guarantees Vercel
-// overwrites a value a client sends. The last entry is the one Vercel adds,
-// whether it overwrites the header or appends to a client-supplied value.
-function vercelVisitorAddress(req: Request): string {
-  const entries = headerText(req.headers["x-vercel-forwarded-for"]).split(",");
-  return entries[entries.length - 1].trim();
+// The single address set by the middleware. Proxy headers such as X-Real-IP
+// and x-vercel-forwarded-for are never trusted: on 29 November 2026 a forged
+// x-vercel-forwarded-for sent through the Vercel preview reached the API
+// unchanged about half the time.
+function middlewareVisitorAddress(req: Request): string {
+  return headerText(req.headers[CLIENT_IP_HEADER]);
 }
 
 // Behind Render, req.ip is one of a few shared edge relays, not the visitor.
-// The address Vercel forwards is trusted only when the request also proves it
-// came through the Vercel route; direct calls to Render keep req.ip.
+// The middleware's address is trusted only when the request also carries the
+// shared secret it adds; direct calls to Render keep req.ip.
 export function trustedVisitorIp(req: Request): string | null {
   // Surrounding whitespace from a pasted secret must not disable the feature.
   const received = headerText(req.headers[PROXY_SECRET_HEADER]);
@@ -90,7 +92,7 @@ export function trustedVisitorIp(req: Request): string | null {
     return null;
   }
 
-  const ip = vercelVisitorAddress(req);
+  const ip = middlewareVisitorAddress(req);
   if (!net.isIP(ip)) {
     diagnose("visitor_ip_missing", {
       addressHeaders: ADDRESS_HEADERS.filter(name => req.headers[name] !== undefined),
