@@ -8,7 +8,10 @@ import { observeSlickPayPayment } from "../lib/slickpayObservation";
 import { expireUnpaidSlickPayOrder } from "../lib/slickpayExpiration";
 import { appendAuditLog } from "../lib/auditLog";
 
-const UNPAID_ORDER_RETENTION_MS = 12 * 60 * 60 * 1000;
+// SlickPay payment links expire after 30 minutes. The extra half hour lets a
+// payment started just before expiry, or a delayed confirmation, settle before
+// the order is removed (only after SlickPay still reports it unpaid).
+const UNPAID_ORDER_RETENTION_MS = 60 * 60 * 1000;
 const PAYMENT_CANDIDATE_LIMIT = 100;
 
 export interface PaymentReconciliationSummary {
@@ -85,7 +88,7 @@ async function recordExpiration(
       targetType: "order",
       targetId: order.order_id,
       details: {
-        reason: "unpaid_after_12h",
+        reason: "unpaid_after_1h",
         provider_status: expiration.provider_status || "unknown",
       },
     });
@@ -116,7 +119,7 @@ async function processPaymentCandidate(
   const invoiceId = order.slickpay_invoice_id;
 
   // Une commande sans facture externe est un panier abandonné. Une fois les
-  // 12 heures écoulées, la fonction SQL la supprime atomiquement uniquement
+  // 60 minutes écoulées, la fonction SQL la supprime atomiquement uniquement
   // si elle est toujours impayée et sans stock attribué.
   if (!invoiceId) {
     if (stale) await recordExpiration(order, expirationCutoff, summary);
