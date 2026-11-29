@@ -25,6 +25,7 @@ import { issuePasswordRecoveryToken, readPasswordRecoveryContext } from "../lib/
 import { compromisedPasswordMessage, isKnownCompromisedPassword } from "../lib/compromisedPassword";
 import { PARTNER_ENABLED, AUTO_APPROVE_PARTNERS } from "../config/partnerTiers";
 import { partnerQuestionnaire } from "./partners";
+import { createHash } from "node:crypto";
 
 const router: IRouter = Router();
 const refreshSession = createSessionRefresher(() => createAuthClient());
@@ -67,6 +68,51 @@ const refreshLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Trop de renouvellements de session. Réessayez dans quelques minutes." },
+});
+
+// Behind Render, req.ip is one of a few shared edge relays, so the network
+// limiters above group unrelated visitors. These limiters also count per
+// account, whatever relay or address the attempts come from. The key is a
+// hash so email addresses never sit in memory as limiter keys.
+function emailRateKey(req: import("express").Request): string {
+  const email = normalizeEmail(req.body?.email) || "";
+  return `email:${createHash("sha256").update(email).digest("hex")}`;
+}
+
+function emailLimiter(options: { windowMs: number; max: number; message: string; skipSuccessfulRequests?: boolean }) {
+  return rateLimit({
+    windowMs: options.windowMs,
+    max: options.max,
+    // The network limiter already publishes RateLimit headers for this route.
+    standardHeaders: false,
+    legacyHeaders: false,
+    skipSuccessfulRequests: options.skipSuccessfulRequests ?? false,
+    // Malformed addresses are rejected with 400 before any account lookup.
+    skip: (req) => !normalizeEmail(req.body?.email),
+    keyGenerator: emailRateKey,
+    message: { error: options.message },
+  });
+}
+
+// Successful sign-ins do not count, so only failed attempts lock an account.
+const loginEmailLimiter = emailLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 8,
+  skipSuccessfulRequests: true,
+  message: "Trop de tentatives de connexion. Réessayez dans quelques minutes.",
+});
+
+const registrationEmailLimiter = emailLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  message: "Trop de créations de compte. Réessayez plus tard.",
+});
+
+// Every request may send an email, so the per-address cap is low.
+const recoveryEmailLimiter = emailLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 3,
+  message: "Trop de tentatives de récupération. Réessayez plus tard.",
 });
 
 function normalizeEmail(value: unknown): string | null {
@@ -112,7 +158,7 @@ function publicUser(user: any) {
   };
 }
 
-router.post("/register", registrationLimiter, async (req, res) => {
+router.post("/register", registrationLimiter, registrationEmailLimiter, async (req, res) => {
   try {
     const { email, password, full_name, first_name, last_name, phone } = req.body;
     const normalizedEmail = normalizeEmail(email);
@@ -199,7 +245,7 @@ router.post("/register", registrationLimiter, async (req, res) => {
   }
 });
 
-router.post("/login", loginLimiter, async (req, res) => {
+router.post("/login", loginLimiter, loginEmailLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     const normalizedEmail = normalizeEmail(email);
@@ -361,7 +407,7 @@ router.post("/update-profile", profileLimiter, async (req, res) => {
   }
 });
 
-router.post("/forgot-password", recoveryLimiter, async (req, res) => {
+router.post("/forgot-password", recoveryLimiter, recoveryEmailLimiter, async (req, res) => {
   const requestedAt = Date.now();
   try {
     const { email } = req.body;
