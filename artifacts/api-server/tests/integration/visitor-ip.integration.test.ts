@@ -10,7 +10,8 @@ vi.mock("../../src/lib/supabase", () => {
 });
 
 import app from "../../src/app";
-import { PROXY_SECRET_HEADER, trustedVisitorIp } from "../../src/lib/visitorIp";
+import { PROXY_SECRET_HEADER, resetVisitorIpDiagnostics, trustedVisitorIp } from "../../src/lib/visitorIp";
+import { logger } from "../../src/lib/logger";
 
 const SECRET = "secret-partage-vercel-render-32-caracteres-min";
 
@@ -106,5 +107,82 @@ describe("IP du visiteur transmise par la réécriture Vercel", () => {
 
     expect(trustedVisitorIp(req)).toBe("2001:db8::1");
     expect(req.headers[PROXY_SECRET_HEADER]).toBeUndefined();
+  });
+});
+
+describe("diagnostic de l'IP du visiteur", () => {
+  const fakeRequest = (headers: Record<string, string>) => ({ headers: { ...headers } }) as unknown as Request;
+  let warn: ReturnType<typeof vi.spyOn>;
+  let info: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    resetVisitorIpDiagnostics();
+    vi.stubEnv("TRUSTED_PROXY_SECRET", SECRET);
+    warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    info = vi.spyOn(logger, "info").mockImplementation(() => undefined as never);
+  });
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  const loggedText = () => JSON.stringify([...warn.mock.calls, ...info.mock.calls]);
+
+  it("accepte un secret entouré d'espaces des deux côtés", () => {
+    vi.stubEnv("TRUSTED_PROXY_SECRET", `  ${SECRET}\n`);
+    const req = fakeRequest({ [PROXY_SECRET_HEADER]: ` ${SECRET} `, "x-real-ip": "198.51.100.90" });
+
+    expect(trustedVisitorIp(req)).toBe("198.51.100.90");
+    expect(info).toHaveBeenCalledWith({ visitorIp: { reason: "visitor_ip_trusted" } }, expect.any(String));
+  });
+
+  it("signale un secret différent avec les seules longueurs", () => {
+    const req = fakeRequest({ [PROXY_SECRET_HEADER]: "x".repeat(40), "x-real-ip": "198.51.100.91" });
+
+    expect(trustedVisitorIp(req)).toBeNull();
+    expect(warn).toHaveBeenCalledWith(
+      { visitorIp: { reason: "secret_mismatch", receivedLength: 40, expectedLength: SECRET.length } },
+      expect.any(String),
+    );
+    expect(loggedText()).not.toContain("x".repeat(40));
+    expect(loggedText()).not.toContain(SECRET);
+    expect(loggedText()).not.toContain("198.51.100.91");
+  });
+
+  it("signale l'absence de X-Real-IP avec les seuls noms d'en-têtes", () => {
+    const req = fakeRequest({
+      [PROXY_SECRET_HEADER]: SECRET,
+      "x-forwarded-for": "198.51.100.92, 10.200.0.1",
+      "x-vercel-id": "cdg1::abc",
+    });
+
+    expect(trustedVisitorIp(req)).toBeNull();
+    expect(warn).toHaveBeenCalledWith(
+      { visitorIp: { reason: "visitor_ip_missing", addressHeaders: ["x-forwarded-for", "x-vercel-id"] } },
+      expect.any(String),
+    );
+    expect(loggedText()).not.toContain("198.51.100.92");
+    expect(loggedText()).not.toContain(SECRET);
+  });
+
+  it("signale une requête Vercel arrivée sans secret, pas un appel direct", () => {
+    trustedVisitorIp(fakeRequest({ "x-real-ip": "198.51.100.93" }));
+    expect(warn).not.toHaveBeenCalled();
+
+    trustedVisitorIp(fakeRequest({ "x-real-ip": "198.51.100.93", "x-vercel-id": "cdg1::abc" }));
+    expect(warn).toHaveBeenCalledWith({ visitorIp: { reason: "secret_absent" } }, expect.any(String));
+  });
+
+  it("signale un secret reçu alors que l'API n'en a pas", () => {
+    vi.stubEnv("TRUSTED_PROXY_SECRET", "");
+
+    trustedVisitorIp(fakeRequest({ [PROXY_SECRET_HEADER]: SECRET }));
+    expect(warn).toHaveBeenCalledWith(
+      { visitorIp: { reason: "secret_not_configured", configuredLength: 0 } },
+      expect.any(String),
+    );
+  });
+
+  it("n'écrit qu'une ligne par cause toutes les 10 minutes", () => {
+    for (let i = 0; i < 5; i++) trustedVisitorIp(fakeRequest({ [PROXY_SECRET_HEADER]: "y".repeat(33) }));
+
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 });
