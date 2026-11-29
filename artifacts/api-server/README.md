@@ -69,9 +69,9 @@ Le rapport agrégé s’affiche dans **Administration → Vue d’ensemble**. La
 
 ## IP des visiteurs et limites de débit
 
-Derrière Render, `req.ip` désigne l'un des quelques relais d'entrée de Render, pas le visiteur. Tous les visiteurs partagent donc les mêmes compteurs de limite. Le site appelle l'API via la route Vercel `www.aura-stream.com/api/*`, et Vercel transmet l'IP publique du visiteur dans `x-vercel-forwarded-for`. Cette route n'envoie pas `X-Real-IP`, constaté dans les journaux de production le 29 novembre 2026.
+Derrière Render, `req.ip` désigne l'un des quelques relais d'entrée de Render, pas le visiteur. Tous les visiteurs partagent donc les mêmes compteurs de limite. Le site appelle l'API via la réécriture Vercel `www.aura-stream.com/api/*`. Le middleware Vercel du frontend (`middleware.js`) y lit l'IP du visiteur avec `ipAddress()` de `@vercel/functions`, puis pose ensemble `x-aura-client-ip` et `x-aura-proxy-secret`. Il remplace tous les en-têtes de la requête, si bien qu'un visiteur ne peut fournir ni l'un ni l'autre.
 
-L'API ne croit `x-vercel-forwarded-for` que si la requête porte aussi l'en-tête `x-aura-proxy-secret`, égal à `TRUSTED_PROXY_SECRET`. Elle retient la dernière entrée de cet en-tête, celle qu'ajoute Vercel, et ne croit jamais `X-Real-IP`. Elle remplace alors `req.ip` par l'IP du visiteur pour tous les limiteurs, puis retire le secret de la requête.
+L'API ne croit `x-aura-client-ip`, une adresse unique, que si `x-aura-proxy-secret` est égal à `TRUSTED_PROXY_SECRET`. Elle ne croit jamais `X-Real-IP`, `x-forwarded-for` ni `x-vercel-forwarded-for` : le 29 novembre 2026, un `x-vercel-forwarded-for` forgé à travers la préversion Vercel arrivait tel quel environ une fois sur deux. Elle remplace alors `req.ip` par l'IP du visiteur pour tous les limiteurs, puis retire le secret de la requête.
 
 Les journaux Render indiquent la cause quand l'IP du visiteur n'est pas retenue (champ `visitorIp.reason`, au plus une ligne par cause toutes les 10 minutes) : `secret_mismatch`, `secret_absent`, `secret_not_configured`, `visitor_ip_missing`, ou `visitor_ip_trusted` quand tout fonctionne. Ni le secret ni les adresses n'y figurent.
 
@@ -79,7 +79,7 @@ Les journaux Render indiquent la cause quand l'IP du visiteur n'est pas retenue 
 |---|---|
 | `TRUSTED_PROXY_SECRET` | Secret partagé avec Vercel, d'au moins 32 caractères (sur Render). Absent ou trop court : comportement inchangé. |
 
-Côté Vercel, la même valeur doit être ajoutée en en-tête `x-aura-proxy-secret` aux requêtes `/api/*`. Les appels directs à Render (webhook SlickPay, tâches planifiées) gardent la clé du relais.
+Côté Vercel, la même valeur doit être définie dans la variable `AURA_PROXY_SECRET`, que lit le middleware. Les appels directs à Render (webhook SlickPay, tâches planifiées) gardent la clé du relais.
 
 ## Alertes de stock
 
