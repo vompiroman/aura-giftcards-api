@@ -7,6 +7,7 @@ import router from "./routes";
 import { logger } from "./lib/logger";
 import { attachCookieAuthorization, requestUsesAuthCookies } from "./lib/sessionCookies";
 import { attachWebSession } from "./middleware/webSession";
+import { attachVisitorIp } from "./lib/visitorIp";
 
 const app: Express = express();
 // Trust only the configured number of reverse-proxy hops. A hard-coded trust
@@ -14,6 +15,8 @@ const app: Express = express();
 const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS || "1", 10);
 app.set("trust proxy", Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
 app.disable("x-powered-by");
+// Must run before any rate limiter so they key on the visitor, not the relay.
+app.use(attachVisitorIp);
 
 app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
