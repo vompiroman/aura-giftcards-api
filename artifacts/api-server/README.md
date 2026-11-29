@@ -67,6 +67,18 @@ compte bénéficiaire par défaut n'est défini dans SlickPay.
 
 Le rapport agrégé s’affiche dans **Administration → Vue d’ensemble**. La [cartographie des étapes et les résultats de l’audit](./docs/checkout-measurement.md) précisent les données mesurées.
 
+## IP des visiteurs et limites de débit
+
+Derrière Render, `req.ip` désigne l'un des quelques relais d'entrée de Render, pas le visiteur. Tous les visiteurs partagent donc les mêmes compteurs de limite. Le site appelle l'API via la réécriture Vercel `www.aura-stream.com/api/*`, et Vercel transmet l'IP publique du visiteur dans `X-Real-IP`.
+
+L'API ne croit `X-Real-IP` que si la requête porte aussi l'en-tête `x-aura-proxy-secret`, égal à `TRUSTED_PROXY_SECRET`. Elle remplace alors `req.ip` par l'IP du visiteur pour tous les limiteurs, puis retire le secret de la requête.
+
+| Variable | Description |
+|---|---|
+| `TRUSTED_PROXY_SECRET` | Secret partagé avec Vercel, d'au moins 32 caractères (sur Render). Absent ou trop court : comportement inchangé. |
+
+Côté Vercel, la même valeur doit être ajoutée en en-tête `x-aura-proxy-secret` aux requêtes `/api/*`. Les appels directs à Render (webhook SlickPay, tâches planifiées) gardent la clé du relais.
+
 ## Alertes de stock
 
 Le workflow `stock-alerts.yml` appelle chaque jour la route protégée `/api/cron/stock-alerts`. Seuls les profils Netflix sont stockés et surveillés. Configure les secrets GitHub `PRODUCTION_API_ORIGIN` et `CRON_SECRET`, ainsi que `DISCORD_ADMIN_WEBHOOK_URL` et `LOW_STOCK_THRESHOLD` sur le serveur.
