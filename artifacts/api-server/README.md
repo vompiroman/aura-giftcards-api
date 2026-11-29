@@ -69,9 +69,11 @@ Le rapport agrégé s’affiche dans **Administration → Vue d’ensemble**. La
 
 ## IP des visiteurs et limites de débit
 
-Derrière Render, `req.ip` désigne l'un des quelques relais d'entrée de Render, pas le visiteur. Tous les visiteurs partagent donc les mêmes compteurs de limite. Le site appelle l'API via la réécriture Vercel `www.aura-stream.com/api/*`, et Vercel transmet l'IP publique du visiteur dans `X-Real-IP`.
+Derrière Render, `req.ip` désigne l'un des quelques relais d'entrée de Render, pas le visiteur. Tous les visiteurs partagent donc les mêmes compteurs de limite. Le site appelle l'API via la route Vercel `www.aura-stream.com/api/*`, et Vercel transmet l'IP publique du visiteur dans `x-vercel-forwarded-for`. Cette route n'envoie pas `X-Real-IP`, constaté dans les journaux de production le 29 novembre 2026.
 
-L'API ne croit `X-Real-IP` que si la requête porte aussi l'en-tête `x-aura-proxy-secret`, égal à `TRUSTED_PROXY_SECRET`. Elle remplace alors `req.ip` par l'IP du visiteur pour tous les limiteurs, puis retire le secret de la requête.
+L'API ne croit `x-vercel-forwarded-for` que si la requête porte aussi l'en-tête `x-aura-proxy-secret`, égal à `TRUSTED_PROXY_SECRET`. Elle retient la dernière entrée de cet en-tête, celle qu'ajoute Vercel, et ne croit jamais `X-Real-IP`. Elle remplace alors `req.ip` par l'IP du visiteur pour tous les limiteurs, puis retire le secret de la requête.
+
+Les journaux Render indiquent la cause quand l'IP du visiteur n'est pas retenue (champ `visitorIp.reason`, au plus une ligne par cause toutes les 10 minutes) : `secret_mismatch`, `secret_absent`, `secret_not_configured`, `visitor_ip_missing`, ou `visitor_ip_trusted` quand tout fonctionne. Ni le secret ni les adresses n'y figurent.
 
 | Variable | Description |
 |---|---|
