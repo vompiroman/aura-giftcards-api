@@ -44,6 +44,7 @@ import {
   promoIsActive,
   promoSupportsItems,
   promoUsageExhausted,
+  PROMO_COVERS_TOTAL,
 } from "../lib/promos";
 import { normalizeAlgerianMobile } from "../lib/phone";
 import { expiresAtFromItems } from "../lib/payments";
@@ -378,6 +379,12 @@ router.post("/create-order", createOrderLimiter, async (req, res) => {
       discountAmount = loyaltyRenewalDiscount(pricing.amount);
     }
     const finalAmount = Math.max(0, pricing.amount - discountAmount);
+    // SlickPay cannot invoice 0 DA: without this check the order would be
+    // stored, then /create-invoice would fail and leave it pending.
+    if (finalAmount <= 0 && !approvedPartner) {
+      res.status(400).json(PROMO_COVERS_TOTAL);
+      return;
+    }
 
     const draft = {
       order_id: orderId,

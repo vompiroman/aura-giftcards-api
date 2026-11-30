@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { fromMock, rpcMock } = vi.hoisted(() => ({ fromMock: vi.fn(), rpcMock: vi.fn() }));
 
@@ -9,7 +9,7 @@ vi.mock("../../src/lib/supabase", () => ({
   supabaseAuth: {
     auth: {
       getUser: vi.fn(async () => ({
-        data: { user: { email: "client@example.com" } },
+        data: { user: { id: "33333333-3333-4333-8333-333333333333", email: "client@example.com" } },
         error: null,
       })),
     },
@@ -168,5 +168,57 @@ describe("admin promo contract", () => {
       total: 540,
       subtotal: 600,
     });
+  });
+});
+
+describe("code promo couvrant toute la commande", () => {
+  const fullPromo = {
+    id: promo.id, discount_type: "percentage", discount_value: 100, starts_at: null, ends_at: null,
+    max_uses: 10, max_uses_per_client: 1, services: ["netflix"], active: true,
+  };
+  const promoQuery = () => ({
+    select: vi.fn(() => ({ eq: vi.fn(() => ({ eq: vi.fn(() => ({ single: vi.fn(async () => ({ data: fullPromo, error: null })) })) })) })),
+  });
+  const partnerQuery = (status: string | null) => ({
+    select: vi.fn(() => ({ eq: vi.fn(() => ({
+      maybeSingle: vi.fn(async () => ({ data: status ? { partner_status: status } : null, error: null })),
+    })) })),
+  });
+  const validate = () => {
+    const app = express();
+    app.use(express.json(), promosRouter);
+    return request(app).post("/validate-promo").set("Authorization", "Bearer valid-token")
+      .send({ code: "OFFERT100", items: [{ name: "Netflix Premium 1 mois", quantity: 1 }] });
+  };
+
+  beforeEach(() => {
+    fromMock.mockReset();
+    rpcMock.mockReset();
+    rpcMock.mockResolvedValue({ data: [{ total_uses: 0, client_uses: 0 }], error: null });
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("refuse le code pour un client standard, qui ne pourrait pas payer 0 DA en ligne", async () => {
+    fromMock.mockImplementation((table: string) => table === "promo_codes" ? promoQuery() : partnerQuery(null));
+
+    const response = await validate().expect(400);
+
+    expect(response.body).toMatchObject({ valid: false, code: "PROMO_COVERS_TOTAL" });
+  });
+
+  it("refuse aussi un partenaire non approuvé", async () => {
+    vi.stubEnv("PARTNER_PROGRAM_ENABLED", "true");
+    fromMock.mockImplementation((table: string) => table === "promo_codes" ? promoQuery() : partnerQuery("PENDING"));
+
+    await validate().expect(400);
+  });
+
+  it("accepte le code pour un partenaire approuvé, qui paie 0 DA avec son portefeuille", async () => {
+    vi.stubEnv("PARTNER_PROGRAM_ENABLED", "true");
+    fromMock.mockImplementation((table: string) => table === "promo_codes" ? promoQuery() : partnerQuery("APPROVED"));
+
+    const response = await validate().expect(200);
+
+    expect(response.body).toMatchObject({ valid: true, total: 0, discount_amount: 600 });
   });
 });

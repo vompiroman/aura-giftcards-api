@@ -93,6 +93,26 @@ describe("POST /api/create-order", () => {
     expect(res.status).toBe(400); expect(fromMock).not.toHaveBeenCalled();
   });
 
+  it("refuse un code promo qui couvre toute la commande d'un client standard", async () => {
+    const orders = orderInsertStub();
+    const fullPromo = {
+      id: "11111111-1111-4111-8111-111111111111", discount_type: "fixed", discount_value: 1000,
+      starts_at: null, ends_at: null, max_uses: null, max_uses_per_client: null, services: [], active: true,
+    };
+    fromMock.mockImplementation((table: string) => table === "promo_codes"
+      ? { select: vi.fn(() => ({ eq: vi.fn(() => ({ eq: vi.fn(() => ({ single: vi.fn(async () => ({ data: fullPromo, error: null })) })) })) })) }
+      : orders);
+    rpcMock.mockResolvedValue({ data: [{ total_uses: 0, client_uses: 0 }], error: null });
+
+    const res = await request(app).post("/api/create-order").set("Authorization", `Bearer ${VALID_TOKEN}`)
+      .send({ items: [{ name: "Netflix Premium 1 mois", quantity: 1 }], promo_code: "OFFERT1000" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("PROMO_COVERS_TOTAL");
+    expect(orders.insert).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalledWith("create_measured_checkout_order", expect.anything());
+  });
+
   it("refuse une requête sans token", async () => {
     const res = await request(app)
       .post("/api/create-order")
