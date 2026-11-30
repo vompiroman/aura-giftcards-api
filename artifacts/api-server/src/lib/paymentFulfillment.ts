@@ -29,6 +29,40 @@ export interface FulfillmentResult {
   idempotent?: boolean;
 }
 
+type PromoRedemptionOutcome = "reserved" | "over_limit" | "unavailable";
+
+// The code was checked before payment, but its last use or end date can be
+// reached while the customer is on the SlickPay page. Once SlickPay has
+// verified the payment, the customer has paid the discounted price, so the
+// order is activated and the use is recorded even past the limit.
+async function recordPaidPromoRedemption(
+  promoCodeId: string,
+  orderId: string,
+  clientHash: string,
+): Promise<PromoRedemptionOutcome> {
+  // reserve_promo_redemption counts this order's own redemption, so a second
+  // confirmation (webhook and customer return, or reconciliation) of a
+  // single-use code would otherwise be refused.
+  const { data: existing, error: existingError } = await supabaseAdmin.from("promo_redemptions")
+    .select("order_id").eq("promo_code_id", promoCodeId).eq("order_id", orderId).maybeSingle();
+  if (existingError) return "unavailable";
+  if (existing) return "reserved";
+
+  const { data: reserved, error: reserveError } = await supabaseAdmin.rpc("reserve_promo_redemption", {
+    p_promo_code_id: promoCodeId,
+    p_order_id: orderId,
+    p_client_hash: clientHash,
+  });
+  if (reserveError) return "unavailable";
+  if (reserved === true) return "reserved";
+
+  const { error: recordError } = await supabaseAdmin.from("promo_redemptions").upsert(
+    { promo_code_id: promoCodeId, order_id: orderId, client_hash: clientHash },
+    { onConflict: "promo_code_id,order_id", ignoreDuplicates: true },
+  );
+  return recordError ? "unavailable" : "over_limit";
+}
+
 export async function fulfillVerifiedPayment(
   order: PayableOrder,
   source: "slickpay_return" | "slickpay_webhook" | "slickpay_reconcile" | "partner_wallet",
@@ -46,18 +80,21 @@ export async function fulfillVerifiedPayment(
   // atomique du portefeuille. Il n'existe pas de confirmation manuelle.
 
   if (order.promo_code_id && source !== "partner_wallet") {
-    const { data: reserved, error: reserveError } = await supabaseAdmin.rpc("reserve_promo_redemption", {
-      p_promo_code_id: order.promo_code_id,
-      p_order_id: order.order_id,
-      p_client_hash: clientPromoHash(String(order.assigned_email || "")),
-    });
-    if (reserveError || reserved !== true) {
+    const promoOutcome = await recordPaidPromoRedemption(order.promo_code_id, order.order_id,
+      clientPromoHash(String(order.assigned_email || "")));
+    if (promoOutcome === "unavailable") {
       await notifyAdmin(`Paiement confirmé mais code promo indisponible pour ${order.order_id}.`, {
         level: "critical",
         orderId: order.order_id,
         dedupeKey: `promo-reservation-${order.order_id}`,
       });
       return { payment_status: "paid", order_status: "pending", promo_unavailable: true };
+    }
+    if (promoOutcome === "over_limit") {
+      await notifyAdmin(
+        `Code promo épuisé ou expiré pendant le paiement de ${order.order_id}. Le client a payé le prix remisé : commande activée et utilisation enregistrée au-delà de la limite.`,
+        { level: "warning", orderId: order.order_id, dedupeKey: `promo-over-limit-${order.order_id}` },
+      );
     }
   }
 
