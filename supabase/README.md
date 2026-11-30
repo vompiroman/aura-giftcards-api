@@ -6,13 +6,13 @@ Projet de production : `doolnrhcoqmvebvudnwh` (« Aura Stream »).
 
 Chaque fichier porte le numéro de version enregistré dans `supabase_migrations.schema_migrations` en production, pour que `supabase migration list` compare correctement le dépôt et la base. Les nouvelles modifications de schéma vont ici, sous la forme `AAAAMMJJHHMMSS_nom.sql`.
 
-État vérifié le 30 novembre 2026, en lecture seule sur la production :
+État vérifié le 30 novembre 2026 : **l'historique de production et ce dossier contiennent exactement les mêmes 32 versions.**
 
-- **26 migrations enregistrées en production**, toutes présentes dans le dépôt sous la même version.
+- **26 migrations ont été exécutées par l'historique Supabase.**
   - 16 fichiers sont identiques au SQL exécuté.
   - 8 en diffèrent uniquement par des commentaires ou par `begin;` / `commit;`.
   - 2 contiennent une version plus récente de leurs fonctions que celle enregistrée en production : `20260824110902_atomic_slickpay_observations` et `20260926142843_manual_inventory_assignment`. Ces fonctions ont été réappliquées à la main avec le contenu du dépôt : les fonctions en service ont la même empreinte que les fichiers.
-- **6 migrations du dépôt ont été appliquées à la main**, sans être enregistrées dans l'historique de production. Leurs objets existent en production, avec des fonctions identiques au dépôt :
+- **6 migrations ont été appliquées à la main**, puis enregistrées dans l'historique le 30 novembre 2026, sans être rejouées, après vérification que leurs objets existaient en production. Leur colonne `statements` est vide : leur SQL se trouve dans ce dossier.
   - `20260922143943_delete_inactive_inventory_item`
   - `20261001144000_add_snapchat_manual_activation`
   - `20261003000926_durable_web_sessions`
@@ -20,13 +20,7 @@ Chaque fichier porte le numéro de version enregistré dans `supabase_migrations
   - `20261115154539_partner_operations`
   - `20261115162323_partner_toolkit`
 
-  Tant qu'elles ne sont pas enregistrées, un `supabase db push` tenterait de les rejouer, ce qui échouerait sur des objets déjà existants. Pour les enregistrer sans les exécuter, depuis la racine du dépôt lié au projet :
-
-  ```sh
-  supabase migration repair --status applied 20260922143943 20261001144000 20261003000926 20261114193941 20261115154539 20261115162323
-  ```
-
-  Cette commande écrit dans l'historique de production : elle n'a pas encore été lancée.
+Si une migration est un jour appliquée hors de l'historique, elle s'enregistre sans être exécutée avec `supabase migration repair --status applied <version>`, depuis le dépôt lié au projet.
 
 ## `manual-history/`
 
