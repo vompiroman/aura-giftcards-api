@@ -13,7 +13,7 @@ it("deduplicates stages and reconciles only verified, linked orders on a closed 
       create table public.orders (order_id text primary key, payment_status text, payment_confirmed_at timestamptz);
       grant select on public.orders to service_role;
     `);
-    await db.exec(await readFile(new URL("../../../../supabase/migrations/20261127160000_checkout_funnel.sql", import.meta.url), "utf8"));
+    await db.exec(await readFile(new URL("../../../../supabase/migrations/20261127220109_checkout_funnel.sql", import.meta.url), "utf8"));
     await db.exec(`
       insert into public.checkout_funnel_events values
         ('550e8400-e29b-41d4-a716-446655440000', 'netflix', 'cart_view', '2026-11-02 01:00Z'),

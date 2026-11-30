@@ -1,0 +1,2 @@
+create index if not exists orders_customer_id_idx on public.orders (customer_id) where customer_id is not null;
+create index if not exists orders_gift_card_id_idx on public.orders (gift_card_id) where gift_card_id is not null;

@@ -1,0 +1,49 @@
+# Schéma Supabase
+
+Projet de production : `doolnrhcoqmvebvudnwh` (« Aura Stream »).
+
+## `migrations/`
+
+Chaque fichier porte le numéro de version enregistré dans `supabase_migrations.schema_migrations` en production, pour que `supabase migration list` compare correctement le dépôt et la base. Les nouvelles modifications de schéma vont ici, sous la forme `AAAAMMJJHHMMSS_nom.sql`.
+
+État vérifié le 30 novembre 2026, en lecture seule sur la production :
+
+- **26 migrations enregistrées en production**, toutes présentes dans le dépôt sous la même version.
+  - 16 fichiers sont identiques au SQL exécuté.
+  - 8 en diffèrent uniquement par des commentaires ou par `begin;` / `commit;`.
+  - 2 contiennent une version plus récente de leurs fonctions que celle enregistrée en production : `20260824110902_atomic_slickpay_observations` et `20260926142843_manual_inventory_assignment`. Ces fonctions ont été réappliquées à la main avec le contenu du dépôt : les fonctions en service ont la même empreinte que les fichiers.
+- **6 migrations du dépôt ont été appliquées à la main**, sans être enregistrées dans l'historique de production. Leurs objets existent en production, avec des fonctions identiques au dépôt :
+  - `20260922143943_delete_inactive_inventory_item`
+  - `20261001144000_add_snapchat_manual_activation`
+  - `20261003000926_durable_web_sessions`
+  - `20261114193941_partner_program`
+  - `20261115154539_partner_operations`
+  - `20261115162323_partner_toolkit`
+
+  Tant qu'elles ne sont pas enregistrées, un `supabase db push` tenterait de les rejouer, ce qui échouerait sur des objets déjà existants. Pour les enregistrer sans les exécuter, depuis la racine du dépôt lié au projet :
+
+  ```sh
+  supabase migration repair --status applied 20260922143943 20261001144000 20261003000926 20261114193941 20261115154539 20261115162323
+  ```
+
+  Cette commande écrit dans l'historique de production : elle n'a pas encore été lancée.
+
+## `manual-history/`
+
+Scripts exécutés dans l'éditeur SQL avant le suivi des migrations. Ils documentent l'origine de certains objets et **ne doivent pas être rejoués**. Les fonctions qu'ils définissent ont depuis été remplacées, ou figurent dans `migrations/`, sauf :
+
+- `reserve_promo_redemption` (`migration_security_ops.sql`, puis `migration_promo_payment_reservation.sql`) ;
+- `get_promo_usage` (`migration_promo_usage_paid_only.sql`) ;
+- `handle_user_update`, déclenché à la création d'un compte (`migration_audit_close.sql`).
+
+`get_admin_promo_stats` et `get_admin_dashboard_metrics` sont définies dans `artifacts/api-server/docs/admin-promotions-dashboard.sql`.
+
+## Ce que le dépôt ne permet pas encore
+
+Les tables d'origine (`orders`, `inventory`, `promo_codes`, `clients`…) datent d'avant le suivi des migrations. Le dépôt ne peut donc pas reconstruire une base vide à lui seul. Les tests de transactions utilisent pour cela `scripts/fixtures/partner-schema.sql`.
+
+Pour une base de référence complète, il faudrait générer un instantané du schéma de production (`supabase db dump --schema public`), sans aucune donnée, et l'ajouter comme migration initiale.
+
+## `templates/`
+
+Modèles des e-mails Supabase Auth.

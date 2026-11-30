@@ -103,13 +103,13 @@ export async function openPaymentDatabase(entry: string) {
   const db = new PGlite();
   const files = [
     "scripts/fixtures/partner-schema.sql",
-    "supabase/migrations/20260824101500_atomic_slickpay_observations.sql",
+    "supabase/migrations/20260824110902_atomic_slickpay_observations.sql",
     "supabase/migrations/20261114193941_partner_program.sql",
-    "supabase/migrations/20261126190500_order_activation_revision.sql",
-    "supabase/migrations/20261126192500_link_orders_to_customer_identity.sql",
-    "supabase/migrations/20261126193500_expire_stalled_wallet_deposits.sql",
-    "supabase/migrations/20261127160000_checkout_funnel.sql",
-    "supabase/migrations/20261127233000_checkout_measurement_reliability.sql",
+    "supabase/migrations/20261126184135_order_activation_revision.sql",
+    "supabase/migrations/20261126185526_link_orders_to_customer_identity.sql",
+    "supabase/migrations/20261126190322_expire_stalled_wallet_deposits.sql",
+    "supabase/migrations/20261127220109_checkout_funnel.sql",
+    "supabase/migrations/20261127222543_checkout_measurement_reliability.sql",
   ];
   try {
     await db.exec("create schema cron; create function cron.schedule(text,text,text) returns bigint language sql as 'select 1::bigint'");
