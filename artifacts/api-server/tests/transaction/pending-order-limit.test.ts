@@ -39,7 +39,7 @@ describe("limite des commandes impayées", () => {
       );
     `);
     await db.exec(await readFile(new URL(
-      "../../../../supabase/migrations/20261129180000_keep_invoiced_pending_orders.sql",
+      "../../../../supabase/migrations/20261129173144_keep_invoiced_pending_orders.sql",
       import.meta.url,
     ), "utf8"));
   }, 25_000);

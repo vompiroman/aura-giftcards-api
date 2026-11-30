@@ -1,5 +1,0 @@
--- Superseded by supabase/migrations/20261129180000_keep_invoiced_pending_orders.sql.
---
--- The previous version of this script deleted the customer's unpaid orders
--- older than 30 minutes, including orders whose SlickPay invoice could still
--- be paid. Do not re-apply it. Apply the migration above instead.

@@ -15,7 +15,7 @@ it("counts each exposure once and leaves unreconciled refunds unknown", async ()
       create table public.orders (order_id text primary key, payment_confirmation_source text,
         payment_confirmed_at timestamptz, partner_wallet_refunded_at timestamptz);
     `);
-    await db.exec(await readFile(new URL("../../../../supabase/migrations/20261128140000_checkout_guest_login_ab.sql", import.meta.url), "utf8"));
+    await db.exec(await readFile(new URL("../../../../supabase/migrations/20261128155921_checkout_guest_login_ab.sql", import.meta.url), "utf8"));
     const a = "050e8400-e29b-41d4-a716-446655440000", b = "f50e8400-e29b-41d4-a716-446655440000";
     await db.exec(`
       set role service_role;
