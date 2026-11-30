@@ -49,6 +49,14 @@ export function calculatePromoDiscount(subtotal: number, promo: PromoDefinition)
   return Math.max(0, Math.min(Math.floor(raw), Math.floor(subtotal)));
 }
 
+// SlickPay cannot invoice 0 DA, so a standard customer cannot pay an order a
+// promo covers entirely. Approved partners settle such orders from their
+// wallet instead.
+export const PROMO_COVERS_TOTAL = {
+  code: "PROMO_COVERS_TOTAL",
+  error: "Ce code couvre la totalité de la commande et ne peut pas être utilisé pour un paiement en ligne.",
+} as const;
+
 export function presentPromoCode(row: Record<string, any>, usageCount?: number) {
   const prefix = typeof row.code_prefix === "string" ? row.code_prefix : "";
   const relationCount = Array.isArray(row.promo_redemptions)

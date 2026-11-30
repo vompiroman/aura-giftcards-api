@@ -12,9 +12,11 @@ import {
   promoIsActive,
   promoSupportsItems,
   promoUsageExhausted,
+  PROMO_COVERS_TOTAL,
   type PromoDefinition,
 } from "../lib/promos";
 import { appendAuditLog } from "../lib/auditLog";
+import { PARTNER_ENABLED } from "../config/partnerTiers";
 
 const router = Router();
 const PROMO_FIELDS = [
@@ -118,13 +120,23 @@ function parsePromoDefinition(
   };
 }
 
-async function getPromoEmail(req: AuthedRequest): Promise<string | null> {
+async function getPromoUser(req: AuthedRequest): Promise<{ id: string; email: string } | null> {
   const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
   if (!authorization.startsWith("Bearer ")) return null;
   const token = authorization.slice(7).trim();
   if (!token) return null;
   const { data, error } = await supabaseAuth.auth.getUser(token);
-  return error || !data.user?.email ? null : data.user.email.trim().toLowerCase();
+  return error || !data.user?.id || !data.user.email
+    ? null
+    : { id: data.user.id, email: data.user.email.trim().toLowerCase() };
+}
+
+// Same rule as POST /create-order: only approved partners may check out at 0 DA.
+async function isApprovedPartner(userId: string): Promise<boolean> {
+  if (!PARTNER_ENABLED()) return false;
+  const { data, error } = await supabaseAdmin.from("partner_accounts").select("partner_status")
+    .eq("user_id", userId).maybeSingle();
+  return !error && data?.partner_status === "APPROVED";
 }
 
 async function getPromoStatsMap(): Promise<Map<string, Record<string, unknown>>> {
@@ -146,8 +158,9 @@ function presentPromoWithStats(row: Record<string, any>, stats?: Record<string, 
 }
 
 router.post("/validate-promo", promoValidationLimiter, async (req, res) => {
-  const email = await getPromoEmail(req);
-  if (!email) return res.status(401).json({ error: "Token invalide ou expiré." });
+  const user = await getPromoUser(req);
+  if (!user) return res.status(401).json({ error: "Token invalide ou expiré." });
+  const { email } = user;
   const code = normalizePromoCode(req.body?.code);
   const pricing = computeCart(req.body?.items);
   if (!code || !pricing.ok) {
@@ -174,6 +187,9 @@ router.post("/validate-promo", promoValidationLimiter, async (req, res) => {
   }
 
   const discount = calculatePromoDiscount(pricing.amount, promo);
+  if (pricing.amount - discount <= 0 && !(await isApprovedPartner(user.id))) {
+    return res.status(400).json({ valid: false, ...PROMO_COVERS_TOTAL });
+  }
   return res.json({
     valid: true,
     code,
