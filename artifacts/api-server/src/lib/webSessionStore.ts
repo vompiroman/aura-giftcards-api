@@ -1,5 +1,5 @@
 import { supabaseAdmin, createAuthClient } from "./supabase";
-import { createSessionCipher, createWebSessions, SessionUnavailable, webSessionSecret, type WebSessionStore } from "./webSession";
+import { createSessionCipher, createWebSessions, SessionUnavailable, webSessionSecrets, type WebSessionStore } from "./webSession";
 
 const table = "web_sessions";
 function checked<T>({ data, error }: { data: T; error: unknown }): T {
@@ -37,7 +37,7 @@ export const webSessionStore: WebSessionStore = {
 let engine: ReturnType<typeof createWebSessions> | undefined;
 export function webSessions() {
   return engine ||= createWebSessions({ store: webSessionStore,
-    cipher: createSessionCipher(webSessionSecret()),
+    cipher: createSessionCipher(...webSessionSecrets()),
     refresh: token => createAuthClient().auth.refreshSession({ refresh_token: token }),
   });
 }

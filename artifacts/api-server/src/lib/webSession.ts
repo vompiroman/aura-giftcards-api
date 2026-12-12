@@ -24,8 +24,12 @@ export class SessionUnavailable extends Error {
   constructor() { super("Service de connexion momentanément indisponible."); }
 }
 
-export function webSessionSecret(): string {
-  return process.env.SESSION_ENCRYPTION_KEY || process.env.INVENTORY_CREDENTIALS_KEY || process.env.CLIENT_CREDENTIALS_KEY || "";
+export function webSessionSecrets(): [primary: string, previous?: string] {
+  const dedicated = process.env.SESSION_ENCRYPTION_KEY;
+  const legacy = process.env.INVENTORY_CREDENTIALS_KEY || process.env.CLIENT_CREDENTIALS_KEY || "";
+  if (!dedicated) return [legacy];
+  // The old deployment used the same precedence for sessions and recovery links.
+  return legacy.length >= 32 && legacy !== dedicated ? [dedicated, legacy] : [dedicated];
 }
 
 export function sessionHash(cookie: unknown): string | null {
@@ -35,9 +39,11 @@ export function sessionHash(cookie: unknown): string | null {
 
 // Separate cryptographic purpose from inventory credentials, even when the
 // existing deployment secret is used as key material.
-export function createSessionCipher(secret: string) {
+export function createSessionCipher(secret: string, previousSecret?: string) {
   if (secret.length < 32) throw new SessionUnavailable();
-  const key = crypto.createHash("sha256").update(`aura-web-session-v2:${secret}`).digest();
+  const keyFor = (material: string) => crypto.createHash("sha256").update(`aura-web-session-v2:${material}`).digest();
+  const key = keyFor(secret);
+  const readKeys = previousSecret ? [key, keyFor(previousSecret)] : [key];
   return {
     encrypt(tokens: SessionTokens, id: string): string {
       const iv = crypto.randomBytes(12);
@@ -47,16 +53,25 @@ export function createSessionCipher(secret: string) {
       return ["v2", iv.toString("base64url"), cipher.getAuthTag().toString("base64url"), ciphertext.toString("base64url")].join(".");
     },
     decrypt(value: string, id: string): SessionTokens {
-      try {
-        const [version, iv, tag, ciphertext] = value.split(".");
-        if (version !== "v2") throw new Error();
-        const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64url"));
-        decipher.setAAD(Buffer.from(id));
-        decipher.setAuthTag(Buffer.from(tag, "base64url"));
-        const tokens = JSON.parse(Buffer.concat([decipher.update(Buffer.from(ciphertext, "base64url")), decipher.final()]).toString("utf8"));
-        if (!tokens.access_token || !tokens.refresh_token || !Number.isFinite(tokens.expires_at)) throw new Error();
-        return tokens;
-      } catch { throw new SessionUnavailable(); }
+      const [version, iv, tag, ciphertext] = value.split(".");
+      if (version !== "v2" || !iv || !tag || !ciphertext) throw new SessionUnavailable();
+      const nonce = Buffer.from(iv, "base64url");
+      const authTag = Buffer.from(tag, "base64url");
+      const encrypted = Buffer.from(ciphertext, "base64url");
+      const aad = Buffer.from(id);
+      for (const readKey of readKeys) {
+        try {
+          const decipher = crypto.createDecipheriv("aes-256-gcm", readKey, nonce, { authTagLength: 16 });
+          decipher.setAAD(aad);
+          decipher.setAuthTag(authTag);
+          const tokens = JSON.parse(Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8"));
+          if (!tokens.access_token || !tokens.refresh_token || !Number.isFinite(tokens.expires_at)) throw new SessionUnavailable();
+          return tokens;
+        } catch {
+          // A legacy record can only authenticate with its original key.
+        }
+      }
+      throw new SessionUnavailable();
     },
   };
 }
