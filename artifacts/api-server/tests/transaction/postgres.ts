@@ -26,6 +26,7 @@ export function fixtureDatabase(db: Db) {
       let columns = "*";
       let countOnly = false;
       let sort = "";
+      let limit = "";
       let insertion: Row | undefined;
       let update: Row | undefined;
 
@@ -40,7 +41,7 @@ export function fixtureDatabase(db: Db) {
           if (!where) throw new Error("Fixture updates require a filter");
           sql = `update ${relation} set ${assignments.join(",")}${where} returning ${columns}`;
         } else {
-          sql = `select ${countOnly ? "count(*)::int as count" : columns} from ${relation}${where}${sort}`;
+          sql = `select ${countOnly ? "count(*)::int as count" : columns} from ${relation}${where}${sort}${countOnly ? "" : limit}`;
         }
         const result = await db.query(sql, params);
         // PostgREST delivers timestamps as JSON strings.
@@ -63,6 +64,19 @@ export function fixtureDatabase(db: Db) {
           filters.push(`${identifier(column)} = ${bind(value)}`);
           return query;
         },
+        neq(column: string, value: unknown) {
+          filters.push(`${identifier(column)} is distinct from ${bind(value)}`);
+          return query;
+        },
+        gt(column: string, value: unknown) { filters.push(`${identifier(column)} > ${bind(value)}`); return query; },
+        lte(column: string, value: unknown) { filters.push(`${identifier(column)} <= ${bind(value)}`); return query; },
+        ilike(column: string, value: string) { filters.push(`${identifier(column)} ilike ${bind(value)}`); return query; },
+        not(column: string, operator: string, value: null) {
+          if (operator !== "is" || value !== null) throw new Error("Fixture only supports NOT IS NULL");
+          filters.push(`${identifier(column)} is not null`);
+          return query;
+        },
+        limit(count: number) { limit = ` limit ${Math.trunc(count)}`; return query; },
         is(column: string, value: null) {
           if (value !== null) throw new Error("Fixture only supports the IS NULL check");
           filters.push(`${identifier(column)} is null`);
@@ -72,8 +86,8 @@ export function fixtureDatabase(db: Db) {
           filters.push(values.length ? `${identifier(column)} in (${values.map(bind).join(",")})` : "false");
           return query;
         },
-        order(column: string, options?: { ascending?: boolean }) {
-          sort = ` order by ${identifier(column)} ${options?.ascending === false ? "desc" : "asc"}`;
+        order(column: string, options?: { ascending?: boolean; nullsFirst?: boolean }) {
+          sort += `${sort ? "," : " order by"} ${identifier(column)} ${options?.ascending === false ? "desc" : "asc"}${options?.nullsFirst ? " nulls first" : ""}`;
           return query;
         },
         insert(value: Row) { insertion = value; return query; },
@@ -86,7 +100,7 @@ export function fixtureDatabase(db: Db) {
       };
       return query;
     },
-    async rpc(name: string, inputs: Row) {
+    async rpc(name: string, inputs: Row = {}) {
       const args = Object.entries(inputs);
       const parameters = args.map(([key], index) => `${identifier(key)} => $${index + 1}`);
       const { rows } = await db.query(
@@ -110,6 +124,9 @@ export async function openPaymentDatabase(entry: string) {
     "supabase/migrations/20261126190322_expire_stalled_wallet_deposits.sql",
     "supabase/migrations/20261127220109_checkout_funnel.sql",
     "supabase/migrations/20261127222543_checkout_measurement_reliability.sql",
+    "supabase/migrations/20261126190849_claim_netflix_login_requests.sql",
+    "supabase/migrations/20261212124300_block_mismatched_wallet_deposits.sql",
+    "supabase/migrations/20261212124327_netflix_profile_cleanup_queue.sql",
   ];
   try {
     await db.exec("create schema cron; create function cron.schedule(text,text,text) returns bigint language sql as 'select 1::bigint'");
