@@ -125,8 +125,8 @@ export async function openPaymentDatabase(entry: string) {
     "supabase/migrations/20261127220109_checkout_funnel.sql",
     "supabase/migrations/20261127222543_checkout_measurement_reliability.sql",
     "supabase/migrations/20261126190849_claim_netflix_login_requests.sql",
-    "supabase/migrations/20261212140000_block_mismatched_wallet_deposits.sql",
-    "supabase/migrations/20261212140100_netflix_profile_cleanup_queue.sql",
+    "supabase/migrations/20261212124300_block_mismatched_wallet_deposits.sql",
+    "supabase/migrations/20261212124327_netflix_profile_cleanup_queue.sql",
   ];
   try {
     await db.exec("create schema cron; create function cron.schedule(text,text,text) returns bigint language sql as 'select 1::bigint'");

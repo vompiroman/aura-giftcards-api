@@ -221,9 +221,9 @@ try {
   // The new migrations apply to a ledger and a stock that already hold data.
   await db.exec("reset role");
   const ledgerBefore=await q("select id,status,amount,balance_after from public.wallet_transactions order by id");
-  await db.exec(await file("../supabase/migrations/20261212140000_block_mismatched_wallet_deposits.sql"));
-  await db.exec(await file("../supabase/migrations/20261212140100_netflix_profile_cleanup_queue.sql"));
-  await db.exec(await file("../supabase/migrations/20261212140200_wake_operations_for_blocked_deposits.sql"));
+  await db.exec(await file("../supabase/migrations/20261212124300_block_mismatched_wallet_deposits.sql"));
+  await db.exec(await file("../supabase/migrations/20261212124327_netflix_profile_cleanup_queue.sql"));
+  await db.exec(await file("../supabase/migrations/20261212125533_wake_operations_for_blocked_deposits.sql"));
   assert.deepEqual(await q("select id,status,amount,balance_after from public.wallet_transactions order by id"),ledgerBefore);
   await db.exec("grant select,insert,update,delete on public.inventory to service_role");
   for (const role of ["anon","authenticated"]) {

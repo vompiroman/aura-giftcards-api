@@ -8,6 +8,8 @@ Chaque fichier porte le numéro de version enregistré dans `supabase_migrations
 
 État vérifié le 30 novembre 2026 : **l'historique de production et ce dossier contiennent exactement les mêmes 32 versions.**
 
+Le 12 décembre 2026, trois migrations ont été appliquées par l'historique Supabase (`20261212124300`, `20261212124327`, `20261212125533`) : les deux côtés comptent désormais 35 versions.
+
 - **26 migrations ont été exécutées par l'historique Supabase.**
   - 16 fichiers sont identiques au SQL exécuté.
   - 8 en diffèrent uniquement par des commentaires ou par `begin;` / `commit;`.
