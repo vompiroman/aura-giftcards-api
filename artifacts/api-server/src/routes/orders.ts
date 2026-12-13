@@ -1160,6 +1160,7 @@ const otpLimiter = rateLimit({
 });
 
 router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, res): Promise<any> => {
+  res.setHeader("Cache-Control", "no-store");
   const { order_id, inventory_id, login_request_id } = req.body || {};
   if (typeof order_id !== "string" || !/^ORD-[A-Za-z0-9-]{6,40}$/.test(order_id)) return res.status(400).json({ error: "Identifiant de commande invalide." });
   if (inventory_id !== undefined && (typeof inventory_id !== "string" || !/^[A-Za-z0-9-]{1,80}$/.test(inventory_id))) {
@@ -1254,6 +1255,7 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
         let latest: { code?: string; link?: string; receivedAt: number; uid: number } | undefined;
         const maxMessagesPerAttempt = 20;
         const maxMessageBytes = 256 * 1024;
+        const mailChecks = { recentNetflix: 0, signatureRejected: 0, otherRecipient: 0, unsupportedContent: 0 };
 
         for (let attempt = 1; attempt <= 3; attempt++) {
           const matchingUids = await client.search({ since }, { uid: true });
@@ -1274,11 +1276,19 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
             const receivedAt = message.internalDate ? new Date(message.internalDate).getTime() : NaN;
             if (!Number.isFinite(receivedAt) || receivedAt < since.getTime() || receivedAt > Date.now()) continue;
             if (message.envelope?.from?.some((f: any) => isNetflixSenderAddress(f.address))) {
-              if (!message.source || !await isTrustedAuthenticNetflix(message.source).catch(() => false)) continue;
+              mailChecks.recentNetflix++;
+              if (!message.source || !await isTrustedAuthenticNetflix(message.source).catch(() => false)) {
+                mailChecks.signatureRejected++;
+                continue;
+              }
               const parsed = await simpleParser(message.source);
-              if (!recipientMatches(parsed, targetEmail)) continue;
+              if (!recipientMatches(parsed, targetEmail)) {
+                mailChecks.otherRecipient++;
+                continue;
+              }
 
               const { code, link } = extractNetflixCode(parsed.text || '', (parsed as any).html || '', parsed.subject);
+              if (!code && !link) mailChecks.unsupportedContent++;
               if ((code || link) && (!latest || receivedAt > latest.receivedAt ||
                 (receivedAt === latest.receivedAt && message.uid > latest.uid))) {
                 latest = { code, link, receivedAt, uid: message.uid };
@@ -1299,7 +1309,11 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
           if (!consumed) return res.status(410).json({ code: "NETFLIX_LOGIN_EXPIRED", error: "La demande Netflix a expiré. Prépare une nouvelle connexion." });
           return res.json({ success: true, code: latest.code ?? null, link: latest.link ?? null });
         } else {
-          return res.status(404).json({ error: "Aucun email Netflix récent trouvé. Assurez-vous d'avoir demandé le code sur Netflix puis réessayez dans quelques secondes." });
+          req.log?.info(mailChecks, "Netflix login email pending");
+          return res.status(404).json({
+            code: "NETFLIX_CODE_PENDING",
+            error: "Aucun email Netflix récent trouvé. Assurez-vous d'avoir demandé le code sur Netflix puis réessayez dans quelques secondes.",
+          });
         }
       } finally {
         lock.release();

@@ -34,7 +34,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it("applique l’heure de réception réelle et renvoie le contenu d’un seul message", async () => {
+it.each([true, false])("sur une demande valide, renvoie le message récent ou signale l’attente (mail récent : %s)", async (hasRecentMail) => {
   vi.stubEnv("IMAP_HOST", "imap.hostinger.com");
   vi.stubEnv("IMAP_ADMIN_USER", "mailbox@example.invalid");
   vi.stubEnv("IMAP_ADMIN_PASS", "mailbox-test-value");
@@ -49,8 +49,8 @@ it("applique l’heure de réception réelle et renvoie le contenu d’un seul m
     gt: vi.fn(() => attempt),
     maybeSingle: vi.fn(async () => ({ data: { started_at: startedAt }, error: null })),
   };
-  rpc.mockResolvedValueOnce({ data: { request_id: requestId, expires_at: expiresAt }, error: null })
-    .mockResolvedValueOnce({ data: true, error: null });
+  rpc.mockResolvedValueOnce({ data: { request_id: requestId, expires_at: expiresAt }, error: null });
+  if (hasRecentMail) rpc.mockResolvedValueOnce({ data: true, error: null });
   const query = {
     select: vi.fn(() => query),
     eq: vi.fn(() => query),
@@ -74,8 +74,10 @@ it("applique l’heure de réception réelle et renvoie le contenu d’un seul m
   const envelope = { from: [{ address: "info@netflix.com" }], date: new Date(now) };
   fetchMessages.mockImplementation(async function* () {
     yield { uid: 1, internalDate: new Date(now - 16 * 60_000), envelope, source: Buffer.from("old") };
-    yield { uid: 2, internalDate: new Date(now - 2 * 60_000), envelope, source: Buffer.from("code") };
-    yield { uid: 3, internalDate: new Date(now - 60_000), envelope, source: Buffer.from("link") };
+    if (hasRecentMail) {
+      yield { uid: 2, internalDate: new Date(now - 2 * 60_000), envelope, source: Buffer.from("code") };
+      yield { uid: 3, internalDate: new Date(now - 60_000), envelope, source: Buffer.from("link") };
+    }
   });
   parseMessage.mockImplementation(async (source: Buffer) => ({
     to: { value: [{ address: "fixture@aura-stream.com" }] },
@@ -91,6 +93,15 @@ it("applique l’heure de réception réelle et renvoie le contenu d’un seul m
     .post("/api/get-netflix-otp")
     .set("Authorization", "Bearer test-session")
     .send({ order_id: "ORD-netflix-fixture", login_request_id: requestId });
+
+  expect(response.headers["cache-control"]).toBe("no-store");
+  if (!hasRecentMail) {
+    expect(response.status).toBe(404);
+    expect(response.body.code).toBe("NETFLIX_CODE_PENDING");
+    expect(parseMessage).not.toHaveBeenCalled();
+    expect(rpc).toHaveBeenCalledTimes(1);
+    return;
+  }
 
   expect(response.status).toBe(200);
   expect(response.body).toEqual({ success: true, code: null, link: "https://www.netflix.com/verify/EMAIL_test" });
