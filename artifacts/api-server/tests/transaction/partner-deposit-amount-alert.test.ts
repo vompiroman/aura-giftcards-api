@@ -15,6 +15,7 @@ vi.mock("../../src/lib/auditLog", () => ({ appendAuditLog: vi.fn() }));
 
 import app from "../../src/app";
 import { runPaymentReconciliation } from "../../src/jobs/paymentReconciliation";
+import { retryDepositAmountAlerts } from "../../src/lib/partnerPayments";
 
 const partner = { id: randomUUID(), email: "partner@example.invalid" };
 const partnerSession = { Authorization: "Bearer fixture-partner" };
@@ -42,6 +43,24 @@ async function newPartnerDeposit(amount: number, provider: { amount: number | nu
   )).rows[0] as { id: string };
   invoices.set(invoice, provider);
   return { id, invoice };
+}
+
+// Moves the next permitted attempt into the past, as if the delay had elapsed.
+async function expireAlertDelay(ids: string[]) {
+  await as("postgres", () => db.query(
+    "update public.wallet_transactions set amount_alert_claimed_until = now() - interval '1 second' where id = any($1::uuid[]) and amount_alert_claim is null",
+    [ids],
+  ));
+}
+
+async function blockWithoutAlert(amount: number, received: number, minutesAgo: number) {
+  const { id, invoice } = await newPartnerDeposit(amount, { amount: received, paid: true });
+  await db.query("select public.observe_wallet_deposit($1,$2,'paid',$3)", [id, invoice, received]);
+  await as("postgres", () => db.query(
+    "update public.wallet_transactions set blocked_at = now() - make_interval(mins => $2) where id=$1",
+    [id, minutesAgo],
+  ));
+  return id;
 }
 
 async function depositState(id: string) {
@@ -118,7 +137,7 @@ describe("Recharges partenaires : montant SlickPay incorrect", () => {
     expect(message).not.toContain(partner.email);
     expect(message).not.toContain(partner.id);
     expect(message).not.toContain(invoice);
-    expect(options).toEqual({ level: "critical", dedupeKey: `wallet-amount-${id}` });
+    expect(options).toEqual({ level: "critical", dedupe: false });
 
     // SlickPay replays the callback, then even reports the expected amount.
     await webhook(invoice).expect(200);
@@ -158,11 +177,16 @@ describe("Recharges partenaires : montant SlickPay incorrect", () => {
     expect(await depositState(id)).toMatchObject({ status: "BLOCKED", alerted: false, attempts: 1, wallet_balance: "0.00", has_unlocked_tiers: false });
     expect(deliveredAlerts()).toBe(0);
 
-    // The scheduled operations wake-up now sees an undelivered alert.
-    const pending = await db.query(
-      "select count(*)::int as count from public.wallet_transactions where status='BLOCKED' and amount_alert_sent_at is null and (amount_alert_claimed_until is null or amount_alert_claimed_until <= now())",
-    );
-    expect(pending.rows[0].count).toBe(1);
+    // The next attempt waits a minute: neither the operations wake-up nor an
+    // immediate reconciliation sees the alert yet.
+    const dueQuery = "select count(*)::int as count from public.wallet_transactions where id=$1 and status='BLOCKED' and amount_alert_sent_at is null and (amount_alert_claimed_until is null or amount_alert_claimed_until <= now())";
+    expect((await db.query(dueQuery, [id])).rows[0].count).toBe(0);
+    await runPaymentReconciliation(quietLog);
+    expect(boundary.notifyAdmin).toHaveBeenCalledTimes(1);
+
+    // Once the delay has passed, the scheduled operations wake-up sees it.
+    await expireAlertDelay([id]);
+    expect((await db.query(dueQuery, [id])).rows[0].count).toBe(1);
 
     const summary = await runPaymentReconciliation(quietLog);
     expect(summary).toMatchObject({ errors: 0 });
@@ -183,5 +207,84 @@ describe("Recharges partenaires : montant SlickPay incorrect", () => {
     expect((await db.query("select public.finish_wallet_amount_alert($1,$2,true) as done", [id, claim.claim])).rows[0].done).toBe(true);
     expect((await db.query("select public.finish_wallet_amount_alert($1,$2,true) as done", [id, claim.claim])).rows[0].done).toBe(false);
     expect((await db.query("select public.claim_wallet_amount_alert($1) as claim", [id])).rows[0].claim).toBeNull();
+  });
+
+  // A01 : une panne durable sur les 12 plus anciennes alertes ne doit pas
+  // retarder les suivantes, et les nouvelles tentatives sont espacées.
+  it("traite tout le lot quand les 12 plus anciennes alertes échouent durablement", async () => {
+    const ids: string[] = [];
+    for (let index = 0; index < 14; index++) ids.push(await blockWithoutAlert(3000, 1000 + index, 600 - index));
+    const refused = new Set(ids.slice(0, 12));
+    const referenceOf = (message: string) => ids.find(id => message.includes(id));
+    const attemptsBy = () => {
+      const counts = new Map<string, number>();
+      for (const [message] of boundary.notifyAdmin.mock.calls) {
+        const id = referenceOf(String(message));
+        if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+      }
+      return counts;
+    };
+    boundary.notifyAdmin.mockImplementation(async (message: string) => !refused.has(referenceOf(message) ?? ""));
+
+    // First run: the 12 oldest are tried and refused.
+    await runPaymentReconciliation(quietLog);
+    expect([...attemptsBy().keys()].sort()).toEqual(ids.slice(0, 12).sort());
+
+    // Second run, right after: the refused ones wait, the remaining two go out.
+    await runPaymentReconciliation(quietLog);
+    for (const id of ids.slice(12)) expect(await depositState(id)).toMatchObject({ alerted: true, attempts: 1 });
+
+    // Nothing is retried while the delay runs.
+    const before = boundary.notifyAdmin.mock.calls.length;
+    await runPaymentReconciliation(quietLog);
+    expect(boundary.notifyAdmin.mock.calls.length).toBe(before);
+    const delays = (await db.query(
+      "select round(extract(epoch from amount_alert_claimed_until - now()) / 60)::int as minutes from public.wallet_transactions where id = any($1::uuid[])",
+      [ids.slice(0, 12)],
+    )).rows.map(row => row.minutes);
+    expect(new Set(delays)).toEqual(new Set([1]));
+
+    // A second refusal doubles the delay.
+    await expireAlertDelay(ids.slice(0, 12));
+    await runPaymentReconciliation(quietLog);
+    const doubled = (await db.query(
+      "select round(extract(epoch from amount_alert_claimed_until - now()) / 60)::int as minutes, amount_alert_attempts as attempts from public.wallet_transactions where id=$1",
+      [ids[0]],
+    )).rows[0];
+    expect(doubled).toEqual({ minutes: 2, attempts: 2 });
+
+    // Discord is back: two concurrent retry passes send each alert exactly once.
+    refused.clear();
+    await expireAlertDelay(ids.slice(0, 12));
+    const passes = await Promise.all([retryDepositAmountAlerts(), retryDepositAmountAlerts()]);
+    expect(passes[0].sent + passes[1].sent).toBe(12);
+    expect(passes[0].failed + passes[1].failed).toBe(0);
+    const delivered = new Map<string, number>();
+    boundary.notifyAdmin.mock.settledResults.forEach((result, index) => {
+      const id = referenceOf(String(boundary.notifyAdmin.mock.calls[index][0]));
+      if (id && result.type === "fulfilled" && result.value === true) delivered.set(id, (delivered.get(id) ?? 0) + 1);
+    });
+    expect(delivered.size).toBe(14);
+    expect([...delivered.values()].every(count => count === 1)).toBe(true);
+
+    // The deposits stay blocked and nothing was credited.
+    for (const id of ids) {
+      expect(await depositState(id)).toMatchObject({ status: "BLOCKED", alerted: true, balance_after: null, wallet_balance: "0.00", has_unlocked_tiers: false });
+    }
+    await runPaymentReconciliation(quietLog);
+    expect(boundary.notifyAdmin.mock.settledResults.filter(result => result.type === "fulfilled" && result.value === true).length).toBe(14);
+  });
+
+  it("plafonne l'attente entre deux tentatives à une heure", async () => {
+    const id = await blockWithoutAlert(3000, 10, 1);
+    await as("postgres", () => db.query("update public.wallet_transactions set amount_alert_attempts = 20 where id=$1", [id]));
+    const claim = (await db.query("select public.claim_wallet_amount_alert($1) as claim", [id])).rows[0].claim as { claim: string };
+    expect((await db.query("select public.finish_wallet_amount_alert($1,$2,false) as done", [id, claim.claim])).rows[0].done).toBe(true);
+    const wait = (await db.query(
+      "select round(extract(epoch from amount_alert_claimed_until - now()) / 60)::int as minutes from public.wallet_transactions where id=$1",
+      [id],
+    )).rows[0].minutes;
+    expect(wait).toBe(60);
+    expect((await db.query("select public.due_wallet_amount_alerts(12) as due", [])).rows[0].due).not.toContain(id);
   });
 });
