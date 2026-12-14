@@ -7,6 +7,7 @@ import { simpleParser, type ParsedMail } from "mailparser";
 import { computeCart } from "../config/prices";
 import { checkoutMeasurement } from "../lib/checkoutFunnel";
 import { runCleanupCycle, checkMailboxHealth } from "../jobs/imapCleanup";
+import { sameSecret } from "../lib/sameSecret";
 import { deliverPendingActivationNotifications } from "../jobs/activationNotificationDelivery";
 import { fulfillPaidOrdersWaitingForStock } from "../jobs/stockFulfillment";
 import { runPartnerStockAlerts } from "../jobs/partnerStockAlerts";
@@ -1913,7 +1914,8 @@ router.post("/admin/inventory/:id/test-mailbox", requireAdmin, async (req: Authe
 router.get("/health/mailbox", async (req, res): Promise<any> => {
   try {
     const healthToken = process.env.HEALTH_TOKEN;
-    const healthTokenAccepted = Boolean(healthToken && req.get("x-health-token") === healthToken);
+    const receivedHealthToken = req.get("x-health-token");
+    const healthTokenAccepted = Boolean(healthToken && receivedHealthToken && sameSecret(receivedHealthToken, healthToken));
     if (!healthTokenAccepted) {
       const token = /^Bearer\s+(.+)$/i.exec(req.get("authorization") || "")?.[1]?.trim() || "";
       if (!token) return res.status(404).end();
