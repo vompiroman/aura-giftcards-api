@@ -115,11 +115,15 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
         if (signatureVerified && metadata.wallet_deposit_id && metadata.wallet_deposit_id !== deposit.id) {
           return res.status(400).json({error:"Références incohérentes"});
         }
-        try { await observeDeposit(deposit); }
+        let depositStatus: string;
+        try { depositStatus = await observeDeposit(deposit); }
         catch {
           req.log?.warn({depositId:deposit.id},"Wallet callback verification deferred");
           return res.status(503).json({error:"Vérification du dépôt indisponible."});
         }
+        // A blocked deposit is final for SlickPay: acknowledging it stops the
+        // retries while the administrator alert is handled on our side.
+        if (depositStatus === "BLOCKED") return res.status(200).json({received:true,blocked:true});
         return res.status(200).json({received:true});
       }
     }

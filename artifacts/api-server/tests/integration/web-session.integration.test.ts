@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Session } from "@supabase/supabase-js";
-import { createSessionCipher, createWebSessions, sessionHash, SessionUnavailable } from "../../src/lib/webSession";
+import { issuePasswordRecoveryToken, readPasswordRecoveryContext } from "../../src/lib/passwordRecoveryToken";
+import { createSessionCipher, createWebSessions, sessionHash, SessionUnavailable, webSessionSecrets } from "../../src/lib/webSession";
 import { memoryWebSessionStore } from "./helpers/web-session-store";
 
 const cipher = createSessionCipher("test-key-material-for-sessions-at-least-32-characters");
@@ -13,10 +14,72 @@ function fixture() {
     access_token: `access-${++refreshNumber}`, refresh_token: `refresh-${refreshNumber}`,
     expires_at: Math.floor(time / 1000) + 3600, user: { id: userId },
   } as Session } }));
-  const engine = () => createWebSessions({ store, cipher, refresh, now: () => time });
+  const engine = (sessionCipher = cipher) => createWebSessions({ store, cipher: sessionCipher, refresh, now: () => time });
   const tokens = { access_token: "initial-access", refresh_token: "initial-refresh", expires_at: time / 1000 + 3600 };
   return { engine, store, rows, tokens, refresh, advance: (ms: number) => { time += ms; } };
 }
+
+describe("installation of a dedicated session key", () => {
+  const legacySecret = "legacy-key-for-session-rotation-tests";
+  const dedicatedSecret = "dedicated-key-for-session-rotation-tests";
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(["INVENTORY_CREDENTIALS_KEY", "CLIENT_CREDENTIALS_KEY"])(
+    "keeps existing cookies usable when %s previously encrypted their sessions",
+    async (legacyVariable) => {
+      vi.stubEnv("INVENTORY_CREDENTIALS_KEY", undefined);
+      vi.stubEnv("CLIENT_CREDENTIALS_KEY", undefined);
+      vi.stubEnv("SESSION_ENCRYPTION_KEY", undefined);
+      vi.stubEnv(legacyVariable, legacySecret);
+
+      const f = fixture();
+      const oldCipher = createSessionCipher(...webSessionSecrets());
+      const cookie = await f.engine(oldCipher).create(f.tokens, userId, true);
+      const id = sessionHash(cookie)!;
+      const original = f.rows.get(id)!.encrypted_tokens;
+
+      vi.stubEnv("SESSION_ENCRYPTION_KEY", dedicatedSecret);
+      const currentCipher = createSessionCipher(...webSessionSecrets());
+      await expect(f.engine(currentCipher).resolve(cookie)).resolves.toMatchObject({ tokens: f.tokens });
+      expect(f.refresh).not.toHaveBeenCalled();
+      expect(f.rows.get(id)!.encrypted_tokens).toBe(original);
+
+      f.advance(3600_000);
+      const renewed = await f.engine(currentCipher).resolve(cookie);
+      expect(f.refresh).toHaveBeenCalledExactlyOnceWith(f.tokens.refresh_token);
+      const renewedCiphertext = f.rows.get(id)!.encrypted_tokens;
+      const dedicatedOnly = createSessionCipher(dedicatedSecret);
+      expect(dedicatedOnly.decrypt(renewedCiphertext, id)).toEqual(renewed?.tokens);
+      expect(() => oldCipher.decrypt(renewedCiphertext, id)).toThrow(SessionUnavailable);
+      expect(() => currentCipher.decrypt(original, "different-session")).toThrow(SessionUnavailable);
+
+      const newCookie = await f.engine(currentCipher).create(f.tokens, userId, false);
+      const newId = sessionHash(newCookie)!;
+      expect(dedicatedOnly.decrypt(f.rows.get(newId)!.encrypted_tokens, newId)).toEqual(f.tokens);
+    },
+  );
+
+  it("honors the expiry of a recovery link issued before the key change", () => {
+    const issuedAt = 1_900_000_000_000;
+    const hash = "h".repeat(56);
+    vi.stubEnv("INVENTORY_CREDENTIALS_KEY", legacySecret);
+    vi.stubEnv("CLIENT_CREDENTIALS_KEY", "unused-client-key-for-session-rotation-tests");
+    vi.stubEnv("SESSION_ENCRYPTION_KEY", undefined);
+    const previousToken = issuePasswordRecoveryToken(hash, issuedAt)!;
+
+    vi.stubEnv("SESSION_ENCRYPTION_KEY", dedicatedSecret);
+    const currentToken = issuePasswordRecoveryToken(hash, issuedAt)!;
+    expect(readPasswordRecoveryContext(previousToken, issuedAt + 899_999)).toMatchObject({ hash });
+    expect(readPasswordRecoveryContext(previousToken, issuedAt + 900_000)).toBeNull();
+    expect(readPasswordRecoveryContext(currentToken, issuedAt)).toMatchObject({ hash });
+
+    vi.stubEnv("INVENTORY_CREDENTIALS_KEY", undefined);
+    vi.stubEnv("CLIENT_CREDENTIALS_KEY", undefined);
+    expect(readPasswordRecoveryContext(currentToken, issuedAt)).toMatchObject({ hash });
+    expect(readPasswordRecoveryContext(previousToken, issuedAt)).toBeNull();
+  });
+});
 
 describe("durable opaque browser sessions", () => {
   it("stores only a hash of the stable cookie and encrypts tokens bound to the row", async () => {

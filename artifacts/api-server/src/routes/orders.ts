@@ -7,6 +7,7 @@ import { simpleParser, type ParsedMail } from "mailparser";
 import { computeCart } from "../config/prices";
 import { checkoutMeasurement } from "../lib/checkoutFunnel";
 import { runCleanupCycle, checkMailboxHealth } from "../jobs/imapCleanup";
+import { sameSecret } from "../lib/sameSecret";
 import { deliverPendingActivationNotifications } from "../jobs/activationNotificationDelivery";
 import { fulfillPaidOrdersWaitingForStock } from "../jobs/stockFulfillment";
 import { runPartnerStockAlerts } from "../jobs/partnerStockAlerts";
@@ -776,7 +777,9 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
         .from("orders")
         .select("id, order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at"
           + (PARTNER_SCHEMA_READY() ? ",partner_wallet_paid,partner_wallet_refunded_at" : ""), { count: "exact" })
-        .order(selectedSort.column, { ascending: selectedSort.ascending });
+        .order(selectedSort.column, { ascending: selectedSort.ascending })
+        // Orders sharing a date or an amount keep one order from page to page.
+        .order("order_id", { ascending: true });
       if (statusFilter) query = query.eq("status", statusFilter);
       if (followUpFilter) {
         const now = new Date();
@@ -790,34 +793,15 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
       if (search) query = query.or(`order_id.ilike.%${search}%,assigned_email.ilike.%${search}%`);
       if (dateFrom) query = query.gte("created_at", dateFrom);
       if (dateTo) query = query.lte("created_at", dateTo);
+      // Filtered in the database (computed field admin_item_names) so that the
+      // count and the pages cover every matching order, not a capped batch.
+      if (service) query = query.ilike("admin_item_names", `%${service.toLowerCase()}%`);
       return query;
     };
 
     const offset = (page - 1) * pageSize;
-    let data: any[] | null = null;
-    let error: any = null;
-    let count: number | null = 0;
-    if (service) {
-      // Partial text matching inside a JSON/JSONB array is not expressed
-      // reliably through the Data API. Apply every safe database filter first,
-      // then inspect a bounded administrator-only result set before paginating.
-      const serviceResult = await buildOrdersQuery().range(0, 9_999);
-      error = serviceResult.error;
-      if (!error) {
-        const filtered = (serviceResult.data || []).filter((order: any) =>
-          parseOrderItems(order.items).some((item: any) =>
-            String(item?.name || item?.service || "").toLowerCase().includes(service.toLowerCase()),
-          ),
-        );
-        data = filtered.slice(offset, offset + pageSize);
-        count = filtered.length;
-      }
-    } else {
-      const result = await buildOrdersQuery().range(offset, offset + pageSize - 1);
-      data = result.data;
-      error = result.error;
-      count = result.count;
-    }
+    const result = await buildOrdersQuery().range(offset, offset + pageSize - 1);
+    const { data, error, count } = result;
 
     if (error) {
       req.log.error({ error }, "Supabase error fetching all orders");
@@ -902,6 +886,45 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
       return res.status(409).json({ error: "Impossible de terminer une commande dont le paiement n'est pas confirmé." });
     }
 
+    if (status === "cancelled") {
+      // One transaction cancels the order and queues its Netflix profiles for
+      // cleanup. The payment, its SlickPay reference and SlickPay itself are
+      // left untouched: no cancellation or refund request is sent.
+      const { data: cancellation, error: cancelError } = await supabaseAdmin.rpc("cancel_order_with_profile_cleanup", {
+        p_order_id: order_id,
+        p_revision: currentOrder.activation_revision,
+      });
+      if (cancelError) {
+        req.log.error({ code: cancelError.code }, "Order cancellation failed");
+        return res.status(500).json({ error: "Erreur lors de la mise à jour." });
+      }
+      const outcome = String(cancellation?.result || "");
+      if (outcome === "not_found") return res.status(404).json({ error: "Commande introuvable." });
+      if (outcome === "revision_changed") return res.status(409).json({ error: "La commande a changé. Actualise la page et réessaie." });
+      if (outcome === "already_cancelled") return res.json({ success: true, status: "cancelled", already_cancelled: true, cleanup_profiles: 0 });
+      if (outcome !== "cancelled") return res.status(500).json({ error: "Erreur lors de la mise à jour." });
+      const cleanupIds: string[] = Array.isArray(cancellation.cleanup_inventory_ids) ? cancellation.cleanup_inventory_ids : [];
+      const preservedIds: string[] = Array.isArray(cancellation.preserved_inventory_ids) ? cancellation.preserved_inventory_ids : [];
+      void appendAuditLog({
+        action: "admin_order_status_update",
+        actorUserId: req.adminUserId,
+        targetType: "order",
+        targetId: order_id,
+        details: {
+          status,
+          cleanup_inventory_ids: cleanupIds,
+          preserved_inventory_ids: preservedIds,
+          renewal_order_id: cancellation.renewal_order_id || null,
+        },
+      });
+      return res.json({
+        success: true,
+        status: "cancelled",
+        cleanup_profiles: cleanupIds.length,
+        preserved_profiles: preservedIds.length,
+      });
+    }
+
     const update: Record<string, any> = { status };
     if (status === "pending" && currentOrder.payment_status === "failed") update.payment_status = "unpaid";
     if (status === "active") {
@@ -911,7 +934,6 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
       update.completed_at = null;
     }
     if (status === "completed") update.completed_at = new Date().toISOString();
-    if (status === "cancelled" && currentOrder.payment_status !== "paid") update.payment_status = "failed";
     const { data: changedOrder, error: updateError } = await supabaseAdmin
       .from("orders")
       .update(update)
@@ -1122,6 +1144,7 @@ const otpLimiter = rateLimit({
 });
 
 router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, res): Promise<any> => {
+  res.setHeader("Cache-Control", "no-store");
   const { order_id, inventory_id, login_request_id } = req.body || {};
   if (typeof order_id !== "string" || !/^ORD-[A-Za-z0-9-]{6,40}$/.test(order_id)) return res.status(400).json({ error: "Identifiant de commande invalide." });
   if (inventory_id !== undefined && (typeof inventory_id !== "string" || !/^[A-Za-z0-9-]{1,80}$/.test(inventory_id))) {
@@ -1216,6 +1239,7 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
         let latest: { code?: string; link?: string; receivedAt: number; uid: number } | undefined;
         const maxMessagesPerAttempt = 20;
         const maxMessageBytes = 256 * 1024;
+        const mailChecks = { recentNetflix: 0, signatureRejected: 0, otherRecipient: 0, unsupportedContent: 0 };
 
         for (let attempt = 1; attempt <= 3; attempt++) {
           const matchingUids = await client.search({ since }, { uid: true });
@@ -1236,11 +1260,19 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
             const receivedAt = message.internalDate ? new Date(message.internalDate).getTime() : NaN;
             if (!Number.isFinite(receivedAt) || receivedAt < since.getTime() || receivedAt > Date.now()) continue;
             if (message.envelope?.from?.some((f: any) => isNetflixSenderAddress(f.address))) {
-              if (!message.source || !await isTrustedAuthenticNetflix(message.source).catch(() => false)) continue;
+              mailChecks.recentNetflix++;
+              if (!message.source || !await isTrustedAuthenticNetflix(message.source).catch(() => false)) {
+                mailChecks.signatureRejected++;
+                continue;
+              }
               const parsed = await simpleParser(message.source);
-              if (!recipientMatches(parsed, targetEmail)) continue;
+              if (!recipientMatches(parsed, targetEmail)) {
+                mailChecks.otherRecipient++;
+                continue;
+              }
 
               const { code, link } = extractNetflixCode(parsed.text || '', (parsed as any).html || '', parsed.subject);
+              if (!code && !link) mailChecks.unsupportedContent++;
               if ((code || link) && (!latest || receivedAt > latest.receivedAt ||
                 (receivedAt === latest.receivedAt && message.uid > latest.uid))) {
                 latest = { code, link, receivedAt, uid: message.uid };
@@ -1261,7 +1293,11 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
           if (!consumed) return res.status(410).json({ code: "NETFLIX_LOGIN_EXPIRED", error: "La demande Netflix a expiré. Prépare une nouvelle connexion." });
           return res.json({ success: true, code: latest.code ?? null, link: latest.link ?? null });
         } else {
-          return res.status(404).json({ error: "Aucun email Netflix récent trouvé. Assurez-vous d'avoir demandé le code sur Netflix puis réessayez dans quelques secondes." });
+          req.log?.info(mailChecks, "Netflix login email pending");
+          return res.status(404).json({
+            code: "NETFLIX_CODE_PENDING",
+            error: "Aucun email Netflix récent trouvé. Assurez-vous d'avoir demandé le code sur Netflix puis réessayez dans quelques secondes.",
+          });
         }
       } finally {
         lock.release();
@@ -1287,24 +1323,61 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
 
 
 // Admin inventory routes
+// The Netflix stock is read page by page with a stable order, so a row cap on
+// API responses (Supabase max_rows) can no longer hide old profiles. Counters
+// are counted in the database, not on the rows sent. The cleanup view is
+// filtered here, and orders are looked up only for the rows sent, in batches.
+const INVENTORY_PAGE_SIZE = 500;
+const INVENTORY_MAX_ROWS = 20_000;
+// Kept at or below the API row cap, or a lookup would lose orders.
+const INVENTORY_ORDER_BATCH = 100;
+const INVENTORY_COLUMNS = "id, service, account_email, is_used, assigned_order_id, assigned_at, created_at, profile_name, profile_pin, imap_host, imap_port, imap_user, account_password, imap_password, cleanup_order_id, cleanup_requested_at, restocked_at";
+
 router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
   try {
-    const { data, error } = await supabaseAdmin
+    const view = req.query.view === "cleanup" ? "cleanup" : "all";
+    const netflixCount = () => supabaseAdmin
       .from("inventory")
-      .select("id, service, account_email, is_used, assigned_order_id, assigned_at, created_at, profile_name, profile_pin, imap_host, imap_port, imap_user, account_password, imap_password")
-      .ilike("service", "netflix")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
+      .select("id", { count: "exact", head: true })
+      .ilike("service", "netflix");
+    const [total, available, cleanup] = await Promise.all([
+      netflixCount(),
+      netflixCount().eq("is_used", false),
+      netflixCount().not("cleanup_requested_at", "is", null),
+    ]);
+    for (const result of [total, available, cleanup]) if (result.error) throw result.error;
+    const counts = { total: total.count ?? 0, available: available.count ?? 0, cleanup: cleanup.count ?? 0 };
+    const expected = view === "cleanup" ? counts.cleanup : counts.total;
 
-    const assignedOrderIds = [...new Set((data || [])
+    const data: any[] = [];
+    // Stops at the counted total, or on an empty page if rows were removed
+    // meanwhile. A page shorter than asked does not end the read: the API may
+    // cap responses below INVENTORY_PAGE_SIZE.
+    while (data.length < Math.min(expected, INVENTORY_MAX_ROWS)) {
+      let query = supabaseAdmin
+        .from("inventory")
+        .select(INVENTORY_COLUMNS)
+        .ilike("service", "netflix");
+      if (view === "cleanup") query = query.not("cleanup_requested_at", "is", null);
+      const { data: page, error } = await query
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true })
+        .range(data.length, data.length + INVENTORY_PAGE_SIZE - 1);
+      if (error) throw error;
+      if (!page?.length) break;
+      data.push(...page);
+    }
+    const rows = data.slice(0, INVENTORY_MAX_ROWS);
+
+    const assignedOrderIds = [...new Set(rows
       .map((item: any) => String(item.assigned_order_id || ""))
       .filter(Boolean))];
     const orderById = new Map<string, { status: string; expires_at: string | null }>();
-    if (assignedOrderIds.length > 0) {
+    for (let start = 0; start < assignedOrderIds.length; start += INVENTORY_ORDER_BATCH) {
       const { data: assignedOrders, error: assignedOrdersError } = await supabaseAdmin
         .from("orders")
         .select("order_id, status, expires_at")
-        .in("order_id", assignedOrderIds);
+        .in("order_id", assignedOrderIds.slice(start, start + INVENTORY_ORDER_BATCH));
       if (assignedOrdersError) throw assignedOrdersError;
       for (const order of assignedOrders || []) {
         orderById.set(String(order.order_id), {
@@ -1314,7 +1387,10 @@ router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
       }
     }
     res.json({
-      inventory: (data || []).map((item: any) => {
+      view,
+      counts,
+      truncated: expected > rows.length,
+      inventory: rows.map((item: any) => {
         const assignedOrder = item.assigned_order_id
           ? orderById.get(String(item.assigned_order_id))
           : undefined;
@@ -1333,6 +1409,10 @@ router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
           order_status: assignedOrder?.status || null,
           order_expires_at: assignedOrder?.expires_at || null,
           releasable: Boolean(item.is_used && item.assigned_order_id && inventoryCanBeReleased(assignedOrder)),
+          awaiting_cleanup: Boolean(item.cleanup_requested_at),
+          cleanup_order_id: item.cleanup_order_id || null,
+          cleanup_requested_at: item.cleanup_requested_at || null,
+          restocked_at: item.restocked_at || null,
         };
       }),
     });
@@ -1582,10 +1662,13 @@ router.post("/admin/inventory/:id/release", requireAdmin, async (req: AuthedRequ
   try {
     const { data: item, error: lookupError } = await supabaseAdmin
       .from("inventory")
-      .select("id, is_used, assigned_order_id")
+      .select("id, is_used, assigned_order_id, cleanup_requested_at")
       .eq("id", inventoryId)
       .single();
     if (lookupError || !item) return res.status(404).json({ error: "Compte introuvable." });
+    if (item.cleanup_requested_at) {
+      return res.status(409).json({ error: "Ce profil attend son nettoyage. Confirme le nettoyage pour le remettre en stock." });
+    }
     if (!item.is_used || !item.assigned_order_id) {
       return res.status(409).json({ error: "Ce profil est déjà disponible." });
     }
@@ -1641,6 +1724,56 @@ router.post("/admin/inventory/:id/release", requireAdmin, async (req: AuthedRequ
   } catch (err: any) {
     req.log?.error({ code: err?.code }, "Admin inventory release failed");
     return res.status(503).json({ error: "Impossible de libérer ce profil pour le moment." });
+  }
+});
+
+// Confirms that a profile from a cancelled order was cleaned (sessions closed,
+// profile reset) and returns it to the stock. The stored procedure locks the
+// profile, so double clicks and parallel requests restock it once.
+router.post("/admin/inventory/:id/restock", requireAdmin, async (req: AuthedRequest, res): Promise<any> => {
+  const inventoryId = String(req.params.id || "");
+  if (!INVENTORY_ID_RE.test(inventoryId)) {
+    return res.status(400).json({ error: "Identifiant de stock invalide." });
+  }
+  if (req.body?.confirm_cleaned !== true) {
+    return res.status(400).json({ error: "Confirme d'abord que le profil a été nettoyé." });
+  }
+
+  try {
+    const { data, error } = await supabaseAdmin.rpc("restock_cleaned_netflix_profile", {
+      p_inventory_id: inventoryId,
+      p_admin: req.adminUserId,
+    });
+    if (error) throw error;
+    const result = String(data?.result || "");
+    if (result === "not_found") return res.status(404).json({ error: "Compte introuvable." });
+    if (result === "already_restocked") {
+      return res.status(409).json({ code: "already_restocked", error: "Ce profil a déjà été remis en stock." });
+    }
+    if (result === "not_awaiting_cleanup") {
+      return res.status(409).json({ code: "not_awaiting_cleanup", error: "Ce profil n'attend pas de nettoyage." });
+    }
+    if (result === "in_use") {
+      return res.status(409).json({ code: "in_use", error: "Un renouvellement payé utilise encore ce profil. Remise en stock impossible tant qu'il est actif." });
+    }
+    if (result !== "restocked") throw Object.assign(new Error("Unexpected restock result"), { code: "INVENTORY_RESTOCK_RESULT" });
+
+    void appendAuditLog({
+      action: "admin_inventory_cleanup_restock",
+      actorUserId: req.adminUserId,
+      targetType: "inventory",
+      targetId: inventoryId,
+      details: { cancelled_order_id: data.cancelled_order_id || null, cleanup_requested_at: data.cleanup_requested_at || null },
+    });
+    const stockReconciliation = await fulfillPaidOrdersWaitingForStock(req.log).catch((reconcileError) => {
+      req.log?.warn({ errorName: (reconcileError as Error)?.name }, "Post-restock stock reconciliation failed");
+      return null;
+    });
+    res.once("finish",()=>{void runPartnerStockAlerts().catch(()=>req.log?.warn("Partner stock alerts failed"));});
+    return res.json({ success: true, stock_reconciliation: stockReconciliation });
+  } catch (err: any) {
+    req.log?.error({ code: err?.code }, "Admin inventory restock failed");
+    return res.status(503).json({ error: "Impossible de remettre ce profil en stock pour le moment." });
   }
 });
 
@@ -1804,7 +1937,8 @@ router.post("/admin/inventory/:id/test-mailbox", requireAdmin, async (req: Authe
 router.get("/health/mailbox", async (req, res): Promise<any> => {
   try {
     const healthToken = process.env.HEALTH_TOKEN;
-    const healthTokenAccepted = Boolean(healthToken && req.get("x-health-token") === healthToken);
+    const receivedHealthToken = req.get("x-health-token");
+    const healthTokenAccepted = Boolean(healthToken && receivedHealthToken && sameSecret(receivedHealthToken, healthToken));
     if (!healthTokenAccepted) {
       const token = /^Bearer\s+(.+)$/i.exec(req.get("authorization") || "")?.[1]?.trim() || "";
       if (!token) return res.status(404).end();

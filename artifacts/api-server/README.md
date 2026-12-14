@@ -81,6 +81,12 @@ Les journaux Render indiquent la cause quand l'IP du visiteur n'est pas retenue 
 
 Côté Vercel, la même valeur doit être définie dans la variable `AURA_PROXY_SECRET`, que lit le middleware. Les appels directs à Render (webhook SlickPay, tâches planifiées) gardent la clé du relais.
 
+## Première activation de la clé dédiée aux sessions
+
+Déploie d’abord la version de l’API qui sait lire les sessions avec les deux clés. Une fois ce déploiement actif, ajoute `SESSION_ENCRYPTION_KEY` dans Render avec un secret aléatoire de 32 octets ou plus, encodé en texte. Conserve la clé utilisée jusque-là. Les sessions existantes sont rechiffrées avec la nouvelle clé lors de leur prochain renouvellement, et les liens de récupération déjà envoyés gardent leur date d’expiration.
+
+Après activation, tout retour à une version précédente doit conserver une version compatible avec les deux clés et la même configuration. Les sessions créées ou renouvelées depuis l’activation utilisent déjà la clé dédiée.
+
 ## Alertes de stock
 
 Le workflow `stock-alerts.yml` appelle chaque jour la route protégée `/api/cron/stock-alerts`. Seuls les profils Netflix sont stockés et surveillés. Configure les secrets GitHub `PRODUCTION_API_ORIGIN` et `CRON_SECRET`, ainsi que `DISCORD_ADMIN_WEBHOOK_URL` et `LOW_STOCK_THRESHOLD` sur le serveur.

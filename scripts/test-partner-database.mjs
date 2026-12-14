@@ -217,5 +217,95 @@ try {
   await q("update public.orders set expires_at=now()+interval '1 day' where order_id=$1",[card.order_id]);
   assert.equal((await claim())[0].days_before,2);
   assert.equal((await claim()).length,0);
-  console.log("PostgreSQL: candidature, verrouillage, dépôt, doublons, montants, plafonds, débit, paliers, SlickPay, remboursement et privilèges validés.");
+
+  // The new migrations apply to a ledger and a stock that already hold data.
+  await db.exec("reset role");
+  const ledgerBefore=await q("select id,status,amount,balance_after from public.wallet_transactions order by id");
+  await db.exec(await file("../supabase/migrations/20261212124300_block_mismatched_wallet_deposits.sql"));
+  await db.exec(await file("../supabase/migrations/20261212124327_netflix_profile_cleanup_queue.sql"));
+  await db.exec(await file("../supabase/migrations/20261212125533_wake_operations_for_blocked_deposits.sql"));
+  assert.deepEqual(await q("select id,status,amount,balance_after from public.wallet_transactions order by id"),ledgerBefore);
+  await db.exec("grant select,insert,update,delete on public.inventory to service_role");
+  for (const role of ["anon","authenticated"]) {
+    for (const fn of ["claim_wallet_amount_alert(uuid)","finish_wallet_amount_alert(uuid,uuid,boolean)",
+      "cancel_order_with_profile_cleanup(text,integer)","restock_cleaned_netflix_profile(uuid,uuid)"]) {
+      assert.equal(await scalar("select has_function_privilege($1,$2,'execute')",[role,`public.${fn}`]),false);
+    }
+  }
+  await db.exec("set role service_role");
+  const blockedBefore=await state();
+  const d4=await deposit(3000,"invoice-4");
+  assert.equal(await observe(d4,"invoice-4","paid",2000),"BLOCKED");
+  assert.equal(await observe(d4,"invoice-4","paid",3000),"BLOCKED");
+  assert.equal(await observe(d4,"invoice-4","failed",null),"BLOCKED");
+  const d5=await deposit(3000,"invoice-5");
+  assert.equal(await observe(d5,"invoice-5","paid",null),"BLOCKED");
+  assert.deepEqual(await state(),blockedBefore);
+  assert.equal(await scalar("select provider_amount from public.wallet_transactions where id=$1",[d4]),"2000.00");
+  const alertClaims=await Promise.all([1,2].map(()=>scalar("select public.claim_wallet_amount_alert($1)",[d4])));
+  const alertClaim=alertClaims.find(Boolean);
+  assert.equal(alertClaims.filter(Boolean).length,1);
+  assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,false)",[d4,alertClaim.claim]),true);
+  await db.exec("reset role");
+  assert.ok(await scalar("select aura_internal.schedule_operations()"));
+  await db.exec("set role service_role");
+  const retryClaim=await scalar("select public.claim_wallet_amount_alert($1)",[d4]);
+  assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,true)",[d4,retryClaim.claim]),true);
+  assert.equal(await scalar("select public.claim_wallet_amount_alert($1)",[d4]),null);
+  assert.equal(await scalar("select amount_alert_attempts from public.wallet_transactions where id=$1",[d4]),2);
+
+  // A01: applied to a ledger that already holds blocked deposits, the retry
+  // spacing leaves every amount untouched and waits after a refused alert.
+  await db.exec("reset role");
+  const ledgerBeforeSpacing=await q("select id,status,amount,provider_amount,balance_after,amount_alert_sent_at,amount_alert_attempts from public.wallet_transactions order by id");
+  await db.exec(await file("../supabase/migrations/20261214150000_space_wallet_amount_alert_retries.sql"));
+  assert.deepEqual(await q("select id,status,amount,provider_amount,balance_after,amount_alert_sent_at,amount_alert_attempts from public.wallet_transactions order by id"),ledgerBeforeSpacing);
+  for (const role of ["anon","authenticated"]) {
+    for (const fn of ["due_wallet_amount_alerts(integer)","finish_wallet_amount_alert(uuid,uuid,boolean)"]) {
+      assert.equal(await scalar("select has_function_privilege($1,$2,'execute')",[role,`public.${fn}`]),false);
+    }
+  }
+  await db.exec("set role service_role");
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[d5]);
+  const spacedClaim=await scalar("select public.claim_wallet_amount_alert($1)",[d5]);
+  assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,false)",[d5,spacedClaim.claim]),true);
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[]);
+  assert.equal(await scalar("select public.claim_wallet_amount_alert($1)",[d5]),null);
+  await db.exec("reset role");
+  await q("update public.wallet_transactions set amount_alert_claimed_until=now()-interval '1 second' where id=$1",[d5]);
+  await db.exec("set role service_role");
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[d5]);
+  const lateClaim=await scalar("select public.claim_wallet_amount_alert($1)",[d5]);
+  assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,true)",[d5,lateClaim.claim]),true);
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[]);
+  const deposits=await q("select status,count(*)::int as count from public.wallet_transactions where kind='DEPOSIT' group by status order by status");
+  assert.deepEqual(deposits,[{status:"BLOCKED",count:2},{status:"CONFIRMED",count:3}]);
+
+  await db.exec("reset role");
+  await q("insert into public.orders(order_id,assigned_email,amount,status,payment_status,items,slickpay_invoice_id,expires_at) values ('ORD-bench-cleanup',$1,600,'active','paid','[{\"name\":\"Netflix Premium 1 mois\",\"quantity\":2}]','bench-invoice',now()+interval '10 days')",[userEmail]);
+  await q("insert into public.inventory(service,account_email,profile_name,is_used,assigned_order_id) values ('Netflix','cleanup@example.invalid','Aura01',true,'ORD-bench-cleanup'),('Netflix','cleanup@example.invalid','Aura02',true,'ORD-bench-cleanup')");
+  await db.exec("set role service_role");
+  const stockBefore=await scalar("select public.partner_netflix_stock()");
+  const cancelled=await scalar("select public.cancel_order_with_profile_cleanup('ORD-bench-cleanup',null)");
+  assert.equal(cancelled.result,"cancelled");
+  assert.equal(cancelled.cleanup_inventory_ids.length,2);
+  assert.equal((await scalar("select public.cancel_order_with_profile_cleanup('ORD-bench-cleanup',null)")).result,"already_cancelled");
+  assert.deepEqual(await q("select status,payment_status,slickpay_invoice_id from public.orders where order_id='ORD-bench-cleanup'"),
+    [{status:"cancelled",payment_status:"paid",slickpay_invoice_id:"bench-invoice"}]);
+  assert.deepEqual(await scalar("select public.partner_netflix_stock()"),stockBefore);
+  await assert.rejects(()=>q("update public.inventory set is_used=false where id=$1",[cancelled.cleanup_inventory_ids[0]]),/inventory_cleanup_state_check/);
+  const restocks=await Promise.all([1,2].map(()=>scalar("select public.restock_cleaned_netflix_profile($1,$2)",[cancelled.cleanup_inventory_ids[0],admin])));
+  assert.deepEqual(restocks.map(r=>r.result).sort(),["already_restocked","restocked"]);
+  assert.equal((await scalar("select public.partner_netflix_stock()")).profiles,stockBefore.profiles+1);
+  assert.equal(await scalar("select count(*)::int from public.inventory where cleanup_requested_at is not null"),1);
+  // A02: the computed field used by the administrator service filter applies
+  // to existing orders and is reserved to the service role.
+  await db.exec("reset role");
+  await db.exec(await file("../supabase/migrations/20261214160000_admin_order_item_names.sql"));
+  assert.equal(await scalar("select public.admin_item_names(o) from public.orders o where order_id='ORD-bench-cleanup'"),"netflix premium 1 mois");
+  for (const role of ["anon","authenticated"]) {
+    assert.equal(await scalar("select has_function_privilege($1,'public.admin_item_names(public.orders)','execute')",[role]),false);
+  }
+  assert.equal(await scalar("select has_function_privilege('service_role','public.admin_item_names(public.orders)','execute')"),true);
+  console.log("PostgreSQL: candidature, verrouillage, dépôt, doublons, montants, plafonds, débit, paliers, SlickPay, remboursement, dépôts bloqués, alerte unique, reprise espacée des alertes, file de nettoyage Netflix, filtre admin par service et privilèges validés.");
 } finally {await db.close();}

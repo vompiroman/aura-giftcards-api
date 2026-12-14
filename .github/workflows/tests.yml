@@ -27,7 +27,7 @@ jobs:
       - run: node scripts/check-secrets.mjs
         env:
           SECRET_SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-      - run: node --test scripts/test-secret-check.mjs
+      - run: node --test scripts/test-secret-check.mjs scripts/test-e2e-config.mjs
 
   integration:
     needs: secret-scan
@@ -50,11 +50,43 @@ jobs:
           pnpm --filter @workspace/api-server test:integration
           node scripts/test-partner-database.mjs
 
-  e2e:
+  # Whether the payment E2E tests can run. Without the isolated test
+  # environment this job reports « E2E paiement non exécuté » and the E2E job
+  # below is skipped, so its check reads skipped instead of passed. A manual
+  # run that requires the E2E tests fails here when a setting is missing.
+  e2e-config:
+    name: E2E paiement · configuration
     runs-on: ubuntu-latest
     needs: integration
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/check-e2e-config.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the isolated payment test environment
+        id: check
+        run: node scripts/check-e2e-config.mjs
+        env:
+          REQUIRE_E2E: ${{ github.event_name == 'workflow_dispatch' && inputs.require_e2e }}
+          API_BASE: ${{ secrets.E2E_API_BASE }}
+          SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.E2E_SUPABASE_ANON_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.E2E_SUPABASE_SERVICE_ROLE_KEY }}
+          WEBHOOK_SECRET: ${{ secrets.E2E_WEBHOOK_SECRET }}
+          TEST_EMAIL: ${{ secrets.E2E_TEST_EMAIL }}
+          TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+
+  e2e:
+    name: E2E paiement
+    runs-on: ubuntu-latest
+    needs: [integration, e2e-config]
+    if: needs.e2e-config.outputs.enabled == 'true'
     env:
-      REQUIRE_E2E: ${{ github.event_name == 'workflow_dispatch' && inputs.require_e2e }}
       API_BASE: ${{ secrets.E2E_API_BASE }}
       SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
       SUPABASE_ANON_KEY: ${{ secrets.E2E_SUPABASE_ANON_KEY }}
@@ -65,42 +97,13 @@ jobs:
       ITEM_NAME: "Netflix 1 mois"
       ITEM_SERVICE: "Netflix"
     steps:
-      - name: Check E2E configuration
-        id: e2e_config
-        shell: bash
-        run: |
-          required=(API_BASE SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY WEBHOOK_SECRET TEST_EMAIL TEST_PASSWORD)
-          missing=()
-          for name in "${required[@]}"; do
-            if [ -z "${!name}" ]; then
-              missing+=("$name")
-            fi
-          done
-
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "### Payment E2E tests were skipped because the staging environment is incomplete" >> "$GITHUB_STEP_SUMMARY"
-            echo "Missing configuration names: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$REQUIRE_E2E" = "true" ]; then
-              echo "::error::The required payment E2E environment is incomplete."
-              exit 1
-            fi
-            echo "::warning::Payment E2E tests did not run."
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.e2e_config.outputs.enabled == 'true'
-        uses: actions/checkout@v4
-      - if: steps.e2e_config.outputs.enabled == 'true'
-        uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
         with:
           version: 10
-      - if: steps.e2e_config.outputs.enabled == 'true'
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - if: steps.e2e_config.outputs.enabled == 'true'
-        run: pnpm install --frozen-lockfile
-      - if: steps.e2e_config.outputs.enabled == 'true'
-        run: pnpm --filter @workspace/api-server test:e2e:ci
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @workspace/api-server test:e2e:ci
