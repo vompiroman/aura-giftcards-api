@@ -253,6 +253,31 @@ try {
   assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,true)",[d4,retryClaim.claim]),true);
   assert.equal(await scalar("select public.claim_wallet_amount_alert($1)",[d4]),null);
   assert.equal(await scalar("select amount_alert_attempts from public.wallet_transactions where id=$1",[d4]),2);
+
+  // A01: applied to a ledger that already holds blocked deposits, the retry
+  // spacing leaves every amount untouched and waits after a refused alert.
+  await db.exec("reset role");
+  const ledgerBeforeSpacing=await q("select id,status,amount,provider_amount,balance_after,amount_alert_sent_at,amount_alert_attempts from public.wallet_transactions order by id");
+  await db.exec(await file("../supabase/migrations/20261214150000_space_wallet_amount_alert_retries.sql"));
+  assert.deepEqual(await q("select id,status,amount,provider_amount,balance_after,amount_alert_sent_at,amount_alert_attempts from public.wallet_transactions order by id"),ledgerBeforeSpacing);
+  for (const role of ["anon","authenticated"]) {
+    for (const fn of ["due_wallet_amount_alerts(integer)","finish_wallet_amount_alert(uuid,uuid,boolean)"]) {
+      assert.equal(await scalar("select has_function_privilege($1,$2,'execute')",[role,`public.${fn}`]),false);
+    }
+  }
+  await db.exec("set role service_role");
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[d5]);
+  const spacedClaim=await scalar("select public.claim_wallet_amount_alert($1)",[d5]);
+  assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,false)",[d5,spacedClaim.claim]),true);
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[]);
+  assert.equal(await scalar("select public.claim_wallet_amount_alert($1)",[d5]),null);
+  await db.exec("reset role");
+  await q("update public.wallet_transactions set amount_alert_claimed_until=now()-interval '1 second' where id=$1",[d5]);
+  await db.exec("set role service_role");
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[d5]);
+  const lateClaim=await scalar("select public.claim_wallet_amount_alert($1)",[d5]);
+  assert.equal(await scalar("select public.finish_wallet_amount_alert($1,$2,true)",[d5,lateClaim.claim]),true);
+  assert.deepEqual(await scalar("select public.due_wallet_amount_alerts(12)"),[]);
   const deposits=await q("select status,count(*)::int as count from public.wallet_transactions where kind='DEPOSIT' group by status order by status");
   assert.deepEqual(deposits,[{status:"BLOCKED",count:2},{status:"CONFIRMED",count:3}]);
 
@@ -282,5 +307,5 @@ try {
     assert.equal(await scalar("select has_function_privilege($1,'public.admin_item_names(public.orders)','execute')",[role]),false);
   }
   assert.equal(await scalar("select has_function_privilege('service_role','public.admin_item_names(public.orders)','execute')"),true);
-  console.log("PostgreSQL: candidature, verrouillage, dépôt, doublons, montants, plafonds, débit, paliers, SlickPay, remboursement, dépôts bloqués, alerte unique, file de nettoyage Netflix, filtre admin par service et privilèges validés.");
+  console.log("PostgreSQL: candidature, verrouillage, dépôt, doublons, montants, plafonds, débit, paliers, SlickPay, remboursement, dépôts bloqués, alerte unique, reprise espacée des alertes, file de nettoyage Netflix, filtre admin par service et privilèges validés.");
 } finally {await db.close();}

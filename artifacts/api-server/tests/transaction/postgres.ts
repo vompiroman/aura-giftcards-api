@@ -150,6 +150,7 @@ export async function openPaymentDatabase(entry: string) {
     "supabase/migrations/20261126190849_claim_netflix_login_requests.sql",
     "supabase/migrations/20261212124300_block_mismatched_wallet_deposits.sql",
     "supabase/migrations/20261212124327_netflix_profile_cleanup_queue.sql",
+    "supabase/migrations/20261214150000_space_wallet_amount_alert_retries.sql",
     "supabase/migrations/20261214160000_admin_order_item_names.sql",
   ];
   try {

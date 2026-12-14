@@ -47,7 +47,7 @@ export async function deliverDepositAmountAlert(depositId: string): Promise<Amou
         + `Référence du dépôt : ${claim.id}. Montant attendu : ${formatDinars(claim.expected_amount)}. `
         + `Montant reçu : ${formatDinars(claim.received_amount)}. `
         + "Le portefeuille n’a pas été crédité et les paliers ne sont pas débloqués. Vérification manuelle requise.",
-      { level:"critical", dedupeKey:`wallet-amount-${claim.id}` },
+      { level:"critical", dedupe:false },
     );
   } finally {
     const { error: finishError } = await db.rpc("finish_wallet_amount_alert", {
@@ -75,16 +75,16 @@ export async function observeDeposit(tx: { id:string; status:string; provider_in
   return status;
 }
 
+// A failed alert waits longer after each attempt, and the least attempted
+// alerts go first, so alerts Discord keeps refusing cannot hold back the rest.
 export async function retryDepositAmountAlerts(limit = 12) {
-  const { data, error } = await db.from("wallet_transactions").select("id")
-    .eq("kind","DEPOSIT").eq("status","BLOCKED").is("amount_alert_sent_at",null)
-    .order("blocked_at",{ascending:true}).limit(limit);
+  const { data, error } = await db.rpc("due_wallet_amount_alerts", { p_limit:limit });
   if (error) throw error;
   let sent = 0;
   let failed = 0;
-  for (const tx of data || []) {
+  for (const id of (data as string[] | null) || []) {
     try {
-      const result = await deliverDepositAmountAlert(tx.id);
+      const result = await deliverDepositAmountAlert(id);
       if (result === "sent") sent++;
       if (result === "failed") failed++;
     } catch { failed++; }
