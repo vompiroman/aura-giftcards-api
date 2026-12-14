@@ -298,5 +298,14 @@ try {
   assert.deepEqual(restocks.map(r=>r.result).sort(),["already_restocked","restocked"]);
   assert.equal((await scalar("select public.partner_netflix_stock()")).profiles,stockBefore.profiles+1);
   assert.equal(await scalar("select count(*)::int from public.inventory where cleanup_requested_at is not null"),1);
-  console.log("PostgreSQL: candidature, verrouillage, dépôt, doublons, montants, plafonds, débit, paliers, SlickPay, remboursement, dépôts bloqués, alerte unique, reprise espacée des alertes, file de nettoyage Netflix et privilèges validés.");
+  // A02: the computed field used by the administrator service filter applies
+  // to existing orders and is reserved to the service role.
+  await db.exec("reset role");
+  await db.exec(await file("../supabase/migrations/20261214160000_admin_order_item_names.sql"));
+  assert.equal(await scalar("select public.admin_item_names(o) from public.orders o where order_id='ORD-bench-cleanup'"),"netflix premium 1 mois");
+  for (const role of ["anon","authenticated"]) {
+    assert.equal(await scalar("select has_function_privilege($1,'public.admin_item_names(public.orders)','execute')",[role]),false);
+  }
+  assert.equal(await scalar("select has_function_privilege('service_role','public.admin_item_names(public.orders)','execute')"),true);
+  console.log("PostgreSQL: candidature, verrouillage, dépôt, doublons, montants, plafonds, débit, paliers, SlickPay, remboursement, dépôts bloqués, alerte unique, reprise espacée des alertes, file de nettoyage Netflix, filtre admin par service et privilèges validés.");
 } finally {await db.close();}
