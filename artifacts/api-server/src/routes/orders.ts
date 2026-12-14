@@ -1339,24 +1339,61 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
 
 
 // Admin inventory routes
+// The Netflix stock is read page by page with a stable order, so a row cap on
+// API responses (Supabase max_rows) can no longer hide old profiles. Counters
+// are counted in the database, not on the rows sent. The cleanup view is
+// filtered here, and orders are looked up only for the rows sent, in batches.
+const INVENTORY_PAGE_SIZE = 500;
+const INVENTORY_MAX_ROWS = 20_000;
+// Kept at or below the API row cap, or a lookup would lose orders.
+const INVENTORY_ORDER_BATCH = 100;
+const INVENTORY_COLUMNS = "id, service, account_email, is_used, assigned_order_id, assigned_at, created_at, profile_name, profile_pin, imap_host, imap_port, imap_user, account_password, imap_password, cleanup_order_id, cleanup_requested_at, restocked_at";
+
 router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
   try {
-    const { data, error } = await supabaseAdmin
+    const view = req.query.view === "cleanup" ? "cleanup" : "all";
+    const netflixCount = () => supabaseAdmin
       .from("inventory")
-      .select("id, service, account_email, is_used, assigned_order_id, assigned_at, created_at, profile_name, profile_pin, imap_host, imap_port, imap_user, account_password, imap_password, cleanup_order_id, cleanup_requested_at, restocked_at")
-      .ilike("service", "netflix")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
+      .select("id", { count: "exact", head: true })
+      .ilike("service", "netflix");
+    const [total, available, cleanup] = await Promise.all([
+      netflixCount(),
+      netflixCount().eq("is_used", false),
+      netflixCount().not("cleanup_requested_at", "is", null),
+    ]);
+    for (const result of [total, available, cleanup]) if (result.error) throw result.error;
+    const counts = { total: total.count ?? 0, available: available.count ?? 0, cleanup: cleanup.count ?? 0 };
+    const expected = view === "cleanup" ? counts.cleanup : counts.total;
 
-    const assignedOrderIds = [...new Set((data || [])
+    const data: any[] = [];
+    // Stops at the counted total, or on an empty page if rows were removed
+    // meanwhile. A page shorter than asked does not end the read: the API may
+    // cap responses below INVENTORY_PAGE_SIZE.
+    while (data.length < Math.min(expected, INVENTORY_MAX_ROWS)) {
+      let query = supabaseAdmin
+        .from("inventory")
+        .select(INVENTORY_COLUMNS)
+        .ilike("service", "netflix");
+      if (view === "cleanup") query = query.not("cleanup_requested_at", "is", null);
+      const { data: page, error } = await query
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true })
+        .range(data.length, data.length + INVENTORY_PAGE_SIZE - 1);
+      if (error) throw error;
+      if (!page?.length) break;
+      data.push(...page);
+    }
+    const rows = data.slice(0, INVENTORY_MAX_ROWS);
+
+    const assignedOrderIds = [...new Set(rows
       .map((item: any) => String(item.assigned_order_id || ""))
       .filter(Boolean))];
     const orderById = new Map<string, { status: string; expires_at: string | null }>();
-    if (assignedOrderIds.length > 0) {
+    for (let start = 0; start < assignedOrderIds.length; start += INVENTORY_ORDER_BATCH) {
       const { data: assignedOrders, error: assignedOrdersError } = await supabaseAdmin
         .from("orders")
         .select("order_id, status, expires_at")
-        .in("order_id", assignedOrderIds);
+        .in("order_id", assignedOrderIds.slice(start, start + INVENTORY_ORDER_BATCH));
       if (assignedOrdersError) throw assignedOrdersError;
       for (const order of assignedOrders || []) {
         orderById.set(String(order.order_id), {
@@ -1366,7 +1403,10 @@ router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
       }
     }
     res.json({
-      inventory: (data || []).map((item: any) => {
+      view,
+      counts,
+      truncated: expected > rows.length,
+      inventory: rows.map((item: any) => {
         const assignedOrder = item.assigned_order_id
           ? orderById.get(String(item.assigned_order_id))
           : undefined;

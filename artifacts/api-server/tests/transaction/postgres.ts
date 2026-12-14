@@ -16,7 +16,8 @@ const databaseValue = (value: unknown) =>
   value !== null && typeof value === "object" ? JSON.stringify(value) : value;
 
 // A narrow PostgREST adapter. The routes and all stored procedures are real.
-export function fixtureDatabase(db: Db) {
+// maxRows caps every read like the max_rows setting of the Supabase API.
+export function fixtureDatabase(db: Db, { maxRows }: { maxRows?: number } = {}) {
   return {
     from(table: string) {
       const relation = `public.${identifier(table)}`;
@@ -26,7 +27,8 @@ export function fixtureDatabase(db: Db) {
       let columns = "*";
       let countOnly = false;
       let sort = "";
-      let limit = "";
+      let rowLimit: number | undefined;
+      let offset = "";
       let insertion: Row | undefined;
       let update: Row | undefined;
 
@@ -41,6 +43,8 @@ export function fixtureDatabase(db: Db) {
           if (!where) throw new Error("Fixture updates require a filter");
           sql = `update ${relation} set ${assignments.join(",")}${where} returning ${columns}`;
         } else {
+          const cap = Math.min(rowLimit ?? Infinity, maxRows ?? Infinity);
+          const limit = Number.isFinite(cap) ? ` limit ${cap}${offset}` : offset;
           sql = `select ${countOnly ? "count(*)::int as count" : columns} from ${relation}${where}${sort}${countOnly ? "" : limit}`;
         }
         const result = await db.query(sql, params);
@@ -55,7 +59,7 @@ export function fixtureDatabase(db: Db) {
       }
 
       const query = {
-        select(value: string, options?: { head?: boolean }) {
+        select(value: string, options?: { head?: boolean; count?: "exact" }) {
           columns = value === "*" ? value : value.split(",").map(column => identifier(column.trim())).join(",");
           countOnly = options?.head === true;
           return query;
@@ -76,7 +80,12 @@ export function fixtureDatabase(db: Db) {
           filters.push(`${identifier(column)} is not null`);
           return query;
         },
-        limit(count: number) { limit = ` limit ${Math.trunc(count)}`; return query; },
+        limit(count: number) { rowLimit = Math.trunc(count); return query; },
+        range(from: number, to: number) {
+          rowLimit = Math.trunc(to) - Math.trunc(from) + 1;
+          offset = ` offset ${Math.trunc(from)}`;
+          return query;
+        },
         is(column: string, value: null) {
           if (value !== null) throw new Error("Fixture only supports the IS NULL check");
           filters.push(`${identifier(column)} is null`);
