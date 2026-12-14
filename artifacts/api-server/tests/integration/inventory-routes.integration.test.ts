@@ -108,15 +108,27 @@ describe("admin Netflix inventory routes", () => {
     expect(fulfillWaitingMock).not.toHaveBeenCalled();
   });
 
-  it("limite la lecture du stock aux profils Netflix", async () => {
+  it("limite la lecture du stock et ses compteurs aux profils Netflix", async () => {
     const netflixProfile = { id: "profile-netflix", service: "netflix", account_email: "demo@example.com", is_used: false, profile_pin: encryptInventorySecret("0123") };
-    const orderMock = vi.fn(async () => ({ data: [netflixProfile], error: null }));
-    const serviceMock = vi.fn(() => ({ order: orderMock }));
-    fromMock.mockReturnValue({ select: vi.fn(() => ({ ilike: serviceMock })) });
+    const serviceMock = vi.fn();
+    const rangeMock = vi.fn(async () => ({ data: [netflixProfile], error: null }));
+    // Count queries resolve directly; the row query is ordered then paged.
+    const filtered = () => {
+      const counted = Promise.resolve({ count: 1, error: null });
+      return Object.assign(counted, {
+        eq: () => Promise.resolve({ count: 1, error: null }),
+        not: () => Promise.resolve({ count: 0, error: null }),
+        order: () => ({ order: () => ({ range: rangeMock }) }),
+      });
+    };
+    fromMock.mockReturnValue({ select: vi.fn(() => ({ ilike: serviceMock.mockImplementation(filtered) })) });
     const response = await request(app).get("/api/admin/inventory")
       .set("Authorization", adminAuthorization);
     expect(response.status).toBe(200);
-    expect(serviceMock).toHaveBeenCalledWith("service", "netflix");
+    expect(serviceMock.mock.calls.every(call => call[0] === "service" && call[1] === "netflix")).toBe(true);
+    expect(serviceMock).toHaveBeenCalledTimes(4);
+    expect(rangeMock).toHaveBeenCalledWith(0, 499);
+    expect(response.body.counts).toEqual({ total: 1, available: 1, cleanup: 0 });
     expect(response.body.inventory).toHaveLength(1);
     expect(response.body.inventory[0].service).toBe("netflix");
     expect(response.body.inventory[0].profile_pin).toBe("0123");

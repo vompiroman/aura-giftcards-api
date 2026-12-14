@@ -1,7 +1,7 @@
-import crypto from "node:crypto";
 import net from "node:net";
 import type { NextFunction, Request, Response } from "express";
 import { logger } from "./logger";
+import { sameSecret } from "./sameSecret";
 
 // Both headers are set together by the frontend's Vercel middleware
 // (middleware.js) for www.aura-stream.com/api/*. It replaces the incoming
@@ -52,12 +52,6 @@ function headerText(value: string | string[] | undefined): string {
   return (Array.isArray(value) ? value.join(",") : value ?? "").trim();
 }
 
-function sameSecret(received: string, expected: string): boolean {
-  // Hash both values so the comparison takes the same time whatever the length.
-  const a = crypto.createHash("sha256").update(received).digest();
-  const b = crypto.createHash("sha256").update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 // The single address set by the middleware. Proxy headers such as X-Real-IP
 // and x-vercel-forwarded-for are never trusted: on 29 November 2026 a forged

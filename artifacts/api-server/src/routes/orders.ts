@@ -7,6 +7,7 @@ import { simpleParser, type ParsedMail } from "mailparser";
 import { computeCart } from "../config/prices";
 import { checkoutMeasurement } from "../lib/checkoutFunnel";
 import { runCleanupCycle, checkMailboxHealth } from "../jobs/imapCleanup";
+import { sameSecret } from "../lib/sameSecret";
 import { deliverPendingActivationNotifications } from "../jobs/activationNotificationDelivery";
 import { fulfillPaidOrdersWaitingForStock } from "../jobs/stockFulfillment";
 import { runPartnerStockAlerts } from "../jobs/partnerStockAlerts";
@@ -776,7 +777,9 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
         .from("orders")
         .select("id, order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at"
           + (PARTNER_SCHEMA_READY() ? ",partner_wallet_paid,partner_wallet_refunded_at" : ""), { count: "exact" })
-        .order(selectedSort.column, { ascending: selectedSort.ascending });
+        .order(selectedSort.column, { ascending: selectedSort.ascending })
+        // Orders sharing a date or an amount keep one order from page to page.
+        .order("order_id", { ascending: true });
       if (statusFilter) query = query.eq("status", statusFilter);
       if (followUpFilter) {
         const now = new Date();
@@ -790,34 +793,15 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
       if (search) query = query.or(`order_id.ilike.%${search}%,assigned_email.ilike.%${search}%`);
       if (dateFrom) query = query.gte("created_at", dateFrom);
       if (dateTo) query = query.lte("created_at", dateTo);
+      // Filtered in the database (computed field admin_item_names) so that the
+      // count and the pages cover every matching order, not a capped batch.
+      if (service) query = query.ilike("admin_item_names", `%${service.toLowerCase()}%`);
       return query;
     };
 
     const offset = (page - 1) * pageSize;
-    let data: any[] | null = null;
-    let error: any = null;
-    let count: number | null = 0;
-    if (service) {
-      // Partial text matching inside a JSON/JSONB array is not expressed
-      // reliably through the Data API. Apply every safe database filter first,
-      // then inspect a bounded administrator-only result set before paginating.
-      const serviceResult = await buildOrdersQuery().range(0, 9_999);
-      error = serviceResult.error;
-      if (!error) {
-        const filtered = (serviceResult.data || []).filter((order: any) =>
-          parseOrderItems(order.items).some((item: any) =>
-            String(item?.name || item?.service || "").toLowerCase().includes(service.toLowerCase()),
-          ),
-        );
-        data = filtered.slice(offset, offset + pageSize);
-        count = filtered.length;
-      }
-    } else {
-      const result = await buildOrdersQuery().range(offset, offset + pageSize - 1);
-      data = result.data;
-      error = result.error;
-      count = result.count;
-    }
+    const result = await buildOrdersQuery().range(offset, offset + pageSize - 1);
+    const { data, error, count } = result;
 
     if (error) {
       req.log.error({ error }, "Supabase error fetching all orders");
@@ -1339,24 +1323,61 @@ router.post("/get-netflix-otp", otpLimiter, credentialReadLimiter, async (req, r
 
 
 // Admin inventory routes
+// The Netflix stock is read page by page with a stable order, so a row cap on
+// API responses (Supabase max_rows) can no longer hide old profiles. Counters
+// are counted in the database, not on the rows sent. The cleanup view is
+// filtered here, and orders are looked up only for the rows sent, in batches.
+const INVENTORY_PAGE_SIZE = 500;
+const INVENTORY_MAX_ROWS = 20_000;
+// Kept at or below the API row cap, or a lookup would lose orders.
+const INVENTORY_ORDER_BATCH = 100;
+const INVENTORY_COLUMNS = "id, service, account_email, is_used, assigned_order_id, assigned_at, created_at, profile_name, profile_pin, imap_host, imap_port, imap_user, account_password, imap_password, cleanup_order_id, cleanup_requested_at, restocked_at";
+
 router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
   try {
-    const { data, error } = await supabaseAdmin
+    const view = req.query.view === "cleanup" ? "cleanup" : "all";
+    const netflixCount = () => supabaseAdmin
       .from("inventory")
-      .select("id, service, account_email, is_used, assigned_order_id, assigned_at, created_at, profile_name, profile_pin, imap_host, imap_port, imap_user, account_password, imap_password, cleanup_order_id, cleanup_requested_at, restocked_at")
-      .ilike("service", "netflix")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
+      .select("id", { count: "exact", head: true })
+      .ilike("service", "netflix");
+    const [total, available, cleanup] = await Promise.all([
+      netflixCount(),
+      netflixCount().eq("is_used", false),
+      netflixCount().not("cleanup_requested_at", "is", null),
+    ]);
+    for (const result of [total, available, cleanup]) if (result.error) throw result.error;
+    const counts = { total: total.count ?? 0, available: available.count ?? 0, cleanup: cleanup.count ?? 0 };
+    const expected = view === "cleanup" ? counts.cleanup : counts.total;
 
-    const assignedOrderIds = [...new Set((data || [])
+    const data: any[] = [];
+    // Stops at the counted total, or on an empty page if rows were removed
+    // meanwhile. A page shorter than asked does not end the read: the API may
+    // cap responses below INVENTORY_PAGE_SIZE.
+    while (data.length < Math.min(expected, INVENTORY_MAX_ROWS)) {
+      let query = supabaseAdmin
+        .from("inventory")
+        .select(INVENTORY_COLUMNS)
+        .ilike("service", "netflix");
+      if (view === "cleanup") query = query.not("cleanup_requested_at", "is", null);
+      const { data: page, error } = await query
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true })
+        .range(data.length, data.length + INVENTORY_PAGE_SIZE - 1);
+      if (error) throw error;
+      if (!page?.length) break;
+      data.push(...page);
+    }
+    const rows = data.slice(0, INVENTORY_MAX_ROWS);
+
+    const assignedOrderIds = [...new Set(rows
       .map((item: any) => String(item.assigned_order_id || ""))
       .filter(Boolean))];
     const orderById = new Map<string, { status: string; expires_at: string | null }>();
-    if (assignedOrderIds.length > 0) {
+    for (let start = 0; start < assignedOrderIds.length; start += INVENTORY_ORDER_BATCH) {
       const { data: assignedOrders, error: assignedOrdersError } = await supabaseAdmin
         .from("orders")
         .select("order_id, status, expires_at")
-        .in("order_id", assignedOrderIds);
+        .in("order_id", assignedOrderIds.slice(start, start + INVENTORY_ORDER_BATCH));
       if (assignedOrdersError) throw assignedOrdersError;
       for (const order of assignedOrders || []) {
         orderById.set(String(order.order_id), {
@@ -1366,7 +1387,10 @@ router.get("/admin/inventory", requireAdmin, async (req, res): Promise<any> => {
       }
     }
     res.json({
-      inventory: (data || []).map((item: any) => {
+      view,
+      counts,
+      truncated: expected > rows.length,
+      inventory: rows.map((item: any) => {
         const assignedOrder = item.assigned_order_id
           ? orderById.get(String(item.assigned_order_id))
           : undefined;
@@ -1913,7 +1937,8 @@ router.post("/admin/inventory/:id/test-mailbox", requireAdmin, async (req: Authe
 router.get("/health/mailbox", async (req, res): Promise<any> => {
   try {
     const healthToken = process.env.HEALTH_TOKEN;
-    const healthTokenAccepted = Boolean(healthToken && req.get("x-health-token") === healthToken);
+    const receivedHealthToken = req.get("x-health-token");
+    const healthTokenAccepted = Boolean(healthToken && receivedHealthToken && sameSecret(receivedHealthToken, healthToken));
     if (!healthTokenAccepted) {
       const token = /^Bearer\s+(.+)$/i.exec(req.get("authorization") || "")?.[1]?.trim() || "";
       if (!token) return res.status(404).end();
