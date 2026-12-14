@@ -7,6 +7,7 @@ import { simpleParser, type ParsedMail } from "mailparser";
 import { computeCart } from "../config/prices";
 import { checkoutMeasurement } from "../lib/checkoutFunnel";
 import { runCleanupCycle, checkMailboxHealth } from "../jobs/imapCleanup";
+import { sameSecret } from "../lib/sameSecret";
 import { deliverPendingActivationNotifications } from "../jobs/activationNotificationDelivery";
 import { fulfillPaidOrdersWaitingForStock } from "../jobs/stockFulfillment";
 import { runPartnerStockAlerts } from "../jobs/partnerStockAlerts";
@@ -776,7 +777,9 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
         .from("orders")
         .select("id, order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at"
           + (PARTNER_SCHEMA_READY() ? ",partner_wallet_paid,partner_wallet_refunded_at" : ""), { count: "exact" })
-        .order(selectedSort.column, { ascending: selectedSort.ascending });
+        .order(selectedSort.column, { ascending: selectedSort.ascending })
+        // Orders sharing a date or an amount keep one order from page to page.
+        .order("order_id", { ascending: true });
       if (statusFilter) query = query.eq("status", statusFilter);
       if (followUpFilter) {
         const now = new Date();
@@ -790,34 +793,15 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
       if (search) query = query.or(`order_id.ilike.%${search}%,assigned_email.ilike.%${search}%`);
       if (dateFrom) query = query.gte("created_at", dateFrom);
       if (dateTo) query = query.lte("created_at", dateTo);
+      // Filtered in the database (computed field admin_item_names) so that the
+      // count and the pages cover every matching order, not a capped batch.
+      if (service) query = query.ilike("admin_item_names", `%${service.toLowerCase()}%`);
       return query;
     };
 
     const offset = (page - 1) * pageSize;
-    let data: any[] | null = null;
-    let error: any = null;
-    let count: number | null = 0;
-    if (service) {
-      // Partial text matching inside a JSON/JSONB array is not expressed
-      // reliably through the Data API. Apply every safe database filter first,
-      // then inspect a bounded administrator-only result set before paginating.
-      const serviceResult = await buildOrdersQuery().range(0, 9_999);
-      error = serviceResult.error;
-      if (!error) {
-        const filtered = (serviceResult.data || []).filter((order: any) =>
-          parseOrderItems(order.items).some((item: any) =>
-            String(item?.name || item?.service || "").toLowerCase().includes(service.toLowerCase()),
-          ),
-        );
-        data = filtered.slice(offset, offset + pageSize);
-        count = filtered.length;
-      }
-    } else {
-      const result = await buildOrdersQuery().range(offset, offset + pageSize - 1);
-      data = result.data;
-      error = result.error;
-      count = result.count;
-    }
+    const result = await buildOrdersQuery().range(offset, offset + pageSize - 1);
+    const { data, error, count } = result;
 
     if (error) {
       req.log.error({ error }, "Supabase error fetching all orders");
@@ -1953,7 +1937,8 @@ router.post("/admin/inventory/:id/test-mailbox", requireAdmin, async (req: Authe
 router.get("/health/mailbox", async (req, res): Promise<any> => {
   try {
     const healthToken = process.env.HEALTH_TOKEN;
-    const healthTokenAccepted = Boolean(healthToken && req.get("x-health-token") === healthToken);
+    const receivedHealthToken = req.get("x-health-token");
+    const healthTokenAccepted = Boolean(healthToken && receivedHealthToken && sameSecret(receivedHealthToken, healthToken));
     if (!healthTokenAccepted) {
       const token = /^Bearer\s+(.+)$/i.exec(req.get("authorization") || "")?.[1]?.trim() || "";
       if (!token) return res.status(404).end();
