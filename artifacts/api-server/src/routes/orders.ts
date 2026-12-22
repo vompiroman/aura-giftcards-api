@@ -53,6 +53,7 @@ import { loyaltyRenewalDiscount, renewalOffer, sameRenewalItems } from "../lib/r
 
 import { normalizeSnapchatUsername } from "../lib/snapchat";
 import { PARTNER_ENABLED, PARTNER_SCHEMA_READY, uuidPattern } from "../config/partnerTiers";
+import { canConfirmTransfer, confirmBaridiMob, transferColumns } from "./baridimob";
 import { fulfillVerifiedPayment } from "../lib/paymentFulfillment";
 
 const router: IRouter = Router();
@@ -775,7 +776,7 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
     const buildOrdersQuery = () => {
       let query = supabaseAdmin
         .from("orders")
-        .select("id, order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at"
+        .select("id, order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at, " + transferColumns
           + (PARTNER_SCHEMA_READY() ? ",partner_wallet_paid,partner_wallet_refunded_at" : ""), { count: "exact" })
         .order(selectedSort.column, { ascending: selectedSort.ascending })
         // Orders sharing a date or an amount keep one order from page to page.
@@ -811,8 +812,10 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
 
     res.json({ orders: (data || []).map((order: any) => {
       const adminItems = adminOrderItems(order.items);
+      const { slickpay_invoice_id, payment_provider_status, payment_confirmed_at, ...display } = order;
       return {
-        ...order,
+        ...display,
+        can_confirm_baridimob: canConfirmTransfer(order),
         customer_whatsapp: order.customer_whatsapp || customerWhatsappFromItems(order.items),
         items: adminItems,
       };
@@ -822,6 +825,8 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
     res.status(500).json({ error: "Erreur interne du serveur." });
   }
 });
+
+router.post("/admin/confirm-baridimob", requireAdmin, confirmBaridiMob);
 
 router.post("/admin/update-order-status", requireAdmin, async (req: AuthedRequest, res): Promise<any> => {
   try {

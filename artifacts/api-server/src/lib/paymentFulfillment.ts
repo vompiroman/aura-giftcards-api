@@ -65,7 +65,7 @@ async function recordPaidPromoRedemption(
 
 export async function fulfillVerifiedPayment(
   order: PayableOrder,
-  source: "slickpay_return" | "slickpay_webhook" | "slickpay_reconcile" | "partner_wallet",
+  source: "slickpay_return" | "slickpay_webhook" | "slickpay_reconcile" | "partner_wallet" | "baridimob",
   options: { paymentTransitioned: boolean },
 ): Promise<FulfillmentResult> {
   if (["active", "completed"].includes(order.status) && order.payment_status === "paid") {
@@ -77,7 +77,7 @@ export async function fulfillVerifiedPayment(
   }
 
   // Le paiement a déjà été confirmé par l'observation SlickPay ou le débit
-  // atomique du portefeuille. Il n'existe pas de confirmation manuelle.
+  // atomique du portefeuille ou la confirmation BaridiMob par un administrateur.
 
   if (order.promo_code_id && source !== "partner_wallet") {
     const promoOutcome = await recordPaidPromoRedemption(order.promo_code_id, order.order_id,

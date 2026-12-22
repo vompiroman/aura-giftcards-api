@@ -488,7 +488,7 @@ router.post("/verify-payment", verifyPaymentLimiter, async (req: Request, res: E
 
     const { data: order, error: orderError } = await supabase
       .from("orders")
-      .select("order_id, assigned_email, customer_user_id, amount, status, payment_status, promo_code_id, renewal_order_id, slickpay_invoice_id, items, expires_at")
+      .select("order_id, assigned_email, customer_user_id, amount, status, payment_status, promo_code_id, renewal_order_id, slickpay_invoice_id, items, expires_at, payment_confirmation_source")
       .eq("order_id", orderId)
       .single();
 
@@ -498,6 +498,10 @@ router.post("/verify-payment", verifyPaymentLimiter, async (req: Request, res: E
     }
     if (order.customer_user_id !== actor.id) {
       res.status(403).json({ error: "Accès refusé à cette commande." });
+      return;
+    }
+    if (order.payment_confirmation_source === "baridimob") {
+      res.json({ verified: true, payment_status: order.payment_status, order_status: order.status, expires_at: order.expires_at });
       return;
     }
     if (order.status === "active") {
@@ -552,7 +556,7 @@ router.post("/verify-payment", verifyPaymentLimiter, async (req: Request, res: E
       return;
     }
 
-    if (provider.state !== "paid") {
+    if (observation.duplicateTransfer || provider.state !== "paid") {
       res.json({
         verified: true,
         payment_status: observation.payment_status || provider.state,
