@@ -6,7 +6,7 @@ import { notifyAdmin } from "../lib/notifyAdmin";
 import { recordPaymentFailure } from "../lib/paymentAlerts";
 import { fetchSlickPayInvoice } from "../lib/slickpay";
 import { fulfillVerifiedPayment } from "../lib/paymentFulfillment";
-import { observeSlickPayPayment } from "../lib/slickpayObservation";
+import { observeSlickPayPayment, reportDuplicateTransfer } from "../lib/slickpayObservation";
 import { observeDeposit } from "../lib/partnerPayments";
 import { PARTNER_SCHEMA_READY } from "../config/partnerTiers";
 
@@ -130,7 +130,7 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
 
     const query = supabase
       .from("orders")
-      .select("order_id, assigned_email, customer_user_id, status, payment_status, promo_code_id, renewal_order_id, items, amount, slickpay_invoice_id")
+      .select("order_id, assigned_email, customer_user_id, status, payment_status, promo_code_id, renewal_order_id, items, amount, slickpay_invoice_id, payment_confirmation_source")
       .eq("slickpay_invoice_id", invoiceId);
 
     const { data: order, error: fetchErr } = await query.single();
@@ -145,6 +145,15 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
       return res.status(400).json({ error: "Références incohérentes" });
     }
 
+    if (order.payment_confirmation_source === "baridimob") {
+      // The original card link may still be open. Never deliver twice.
+      const invoice = await fetchSlickPayInvoice(invoiceId, 10_000);
+      if (invoice.state === "paid") {
+        await reportDuplicateTransfer(order.order_id);
+      }
+      return res.json({ received: true, idempotent: true });
+    }
+
     if (order.status === "active" || order.status === "completed") {
       return res.status(200).json({ received: true, idempotent: true });
     }
@@ -152,6 +161,7 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
     const verified = await fetchSlickPayInvoice(invoiceId, 10_000);
     const observation = await observeSlickPayPayment(order.order_id, invoiceId, verified);
 
+    if (observation.duplicateTransfer) return res.json({ received: true, idempotent: true });
     if (observation.result === "amount_missing") {
       await notifyAdmin("Montant SlickPay absent de la vérification. Activation bloquée.", {
         level: "critical",

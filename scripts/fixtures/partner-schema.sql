@@ -1,8 +1,13 @@
 create role anon; create role authenticated; create role service_role bypassrls;
 create schema auth;
 create table auth.users(
-  id uuid primary key, email text, email_confirmed_at timestamptz, created_at timestamptz default now()
+  id uuid primary key, email text, email_confirmed_at timestamptz, created_at timestamptz default now(),
+  raw_user_meta_data jsonb, deleted_at timestamptz
 );
+create table public.audit_logs (
+  actor_user_id uuid, action text not null, target_type text, target_id text, details jsonb
+);
+grant insert on public.audit_logs to service_role;
 create table public.orders (
  id uuid primary key default gen_random_uuid(), order_id text unique not null,
  assigned_email text, amount numeric not null, subtotal_amount numeric, discount_amount numeric,

@@ -1,4 +1,5 @@
 import { supabaseAdmin } from "./supabase";
+import { notifyAdmin } from "./notifyAdmin";
 import type { SlickPayInvoiceDetails } from "./payments";
 
 export type SlickPayObservationResult =
@@ -14,8 +15,15 @@ export type SlickPayObservationResult =
 export interface SlickPayObservation {
   result: SlickPayObservationResult;
   transitioned: boolean;
+  duplicateTransfer?: boolean;
   payment_status: string;
   order_status: string;
+}
+
+export async function reportDuplicateTransfer(orderId: string) {
+  await notifyAdmin("Paiement SlickPay reçu après un virement BaridiMob. Vérifier le double paiement.", {
+    level: "critical", orderId, dedupeKey: `double-payment-${orderId}`,
+  });
 }
 
 export async function observeSlickPayPayment(
@@ -46,7 +54,18 @@ export async function observeSlickPayPayment(
     throw new Error("INVALID_SLICKPAY_OBSERVATION");
   }
 
+  // A concurrent BaridiMob confirmation may have won the row lock
+  // while the card callback was fetching the provider's response.
+  let duplicateTransfer = false;
+  if (observed === "already_paid" && provider.state === "paid") {
+    const current = await supabaseAdmin.from("orders").select("payment_confirmation_source")
+      .eq("order_id", orderId).single();
+    if (current.error || !current.data) throw new Error("PAYMENT_SOURCE_UNAVAILABLE");
+    duplicateTransfer = current.data.payment_confirmation_source === "baridimob";
+    if (duplicateTransfer) await reportDuplicateTransfer(orderId);
+  }
   return {
+    ...(duplicateTransfer ? { duplicateTransfer } : {}),
     result: observed as SlickPayObservationResult,
     transitioned: result.transitioned === true,
     payment_status: String(result.payment_status || ""),

@@ -1,0 +1,132 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import request from "supertest";
+import { adminTestToken } from "../integration/helpers/admin-session";
+import { fixtureDatabase, openPaymentDatabase } from "./postgres";
+
+const mock = vi.hoisted(() => ({ getUser: vi.fn(), from: vi.fn(), rpc: vi.fn() }));
+vi.mock("../../src/lib/supabase", () => ({
+  supabaseAdmin: { from: mock.from, rpc: mock.rpc }, supabaseAuth: { auth: { getUser: mock.getUser } },
+}));
+vi.mock("../../src/lib/notifyAdmin", () => ({ notifyAdmin: vi.fn() }));
+import app from "../../src/app";
+
+const admin = "50000000-0000-4000-a000-000000000099";
+const owner = "50000000-0000-4000-a000-000000000001";
+const email = "client@example.invalid";
+const phone = "+213555123456";
+const auth = { Authorization: `Bearer ${adminTestToken(admin)}` };
+const search = (number = phone, params = "") => request(app).post("/api/admin/orders-by-phone" + params)
+  .set(auth).send({ phone: number });
+const body = { phone: "05 55 12 34 56", email, offer: "Netflix Premium 1 mois", expected_amount: 600, confirmed: true };
+const create = (params = {}) => request(app).post("/api/admin/phone-order").set(auth).send({ ...body, ...params });
+let db: Awaited<ReturnType<typeof openPaymentDatabase>>;
+
+describe("Commandes par téléphone", () => {
+  beforeAll(async () => {
+    db = await openPaymentDatabase(process.env.PGLITE_ENTRY!);
+    const fixture = fixtureDatabase(db);
+    mock.from.mockImplementation(fixture.from);
+    mock.rpc.mockImplementation(fixture.rpc);
+  }, 60000);
+  afterAll(async () => { await db?.close(); });
+  beforeEach(async () => {
+    mock.getUser.mockResolvedValue({ data: { user: { id: admin, email: "admin@example.invalid", app_metadata: { role: "admin" } } } });
+    await db.exec("truncate audit_logs; delete from inventory; delete from orders; delete from auth.users;");
+    await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,$2,now(),$3)",
+      [owner, email, JSON.stringify({ phone })]);
+  });
+
+  it("protège recherche et création par MFA et valide les numéros complets", async () => {
+    for (const path of ["orders-by-phone", "phone-order"]) {
+      await request(app).post("/api/admin/" + path).send(body).expect(401);
+      await request(app).post("/api/admin/" + path).set("Authorization", `Bearer ${adminTestToken(admin, "aal1")}`).send(body).expect(403);
+    }
+    await search("05551234567").expect(400);
+    await create({ phone: "xx0555123456" }).expect(400);
+    await create({ expected_amount: 50 }).expect(409);
+    await create({ confirmed: false }).expect(400);
+    expect(mock.rpc).not.toHaveBeenCalled();
+  });
+
+  it("propose le compte unique, crée une seule commande non payée puis la retrouve", async () => {
+    const empty = await search("00213 555 123 456").expect(200);
+    expect(empty.body.creation).toMatchObject({ phone, email, offers: { [body.offer]: 600 } });
+    const responses = await Promise.all([create({ payment_status: "paid", customer_user_id: admin, amount: 5 }), create()]);
+    expect(responses.map(r => r.status).sort()).toEqual([201,409]);
+    const created = responses.find(r => r.status === 201)!.body;
+    expect(created).toMatchObject({ payment_status: "unpaid", status: "pending", amount: 600 });
+    const rows = await db.query("select customer_user_id,customer_whatsapp,payment_status,amount::int,order_id from orders");
+    expect(rows.rows).toEqual([{ customer_user_id: owner, customer_whatsapp: phone, payment_status: "unpaid", amount: 600, order_id: created.order_id }]);
+    for (const value of ["0555123456", "555123456", "+213 5 55 12 34 56", "00213555123456"]) {
+      const found = await search(value).expect(200);
+      expect(found.body.creation).toBeUndefined();
+      expect(found.body.orders).toMatchObject([{ order_id: created.order_id, can_confirm_baridimob: true }]);
+    }
+    expect((await db.query("select actor_user_id,action from audit_logs")).rows)
+      .toEqual([{ actor_user_id: admin, action: "admin_phone_order_create" }]);
+  });
+
+  it("livre une seule fois et uniquement après confirmation du virement", async () => {
+    await db.exec("insert into inventory(service, is_used, profile_name) values ('Netflix', false, 'Test 1'), ('Netflix', false, 'Test 2')");
+    const { body: order } = await create().expect(201);
+    const assignments = async () => (await db.query("select assigned_order_id from inventory where is_used")).rows;
+    expect(await assignments()).toEqual([]);
+    const confirm = () => request(app).post("/api/admin/confirm-baridimob").set(auth)
+      .send({ order_id: order.order_id, reference: "TEST-123456", verified: true, amount: order.amount });
+    await confirm().expect(200);
+    await confirm().expect(409);
+    expect(await assignments()).toEqual([{ assigned_order_id: order.order_id }]);
+    expect((await search().expect(200)).body.orders).toMatchObject([{
+      order_id: order.order_id, payment_status: "paid", status: "active",
+      payment_confirmation_source: "baridimob", can_confirm_baridimob: false,
+    }]);
+  });
+
+  it("ne choisit pas un compte arbitrairement et ne crée rien sans e-mail confirmé", async () => {
+    await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,'other@example.invalid',now(),$2)",
+      [admin, JSON.stringify({ phone: "0555123456" })]);
+    expect((await search().expect(200)).body.creation.email).toBe("");
+    await create({ email: "unknown@example.invalid" }).expect(409);
+    await db.exec("update auth.users set deleted_at=now()");
+    await create().expect(409);
+    await db.exec("update auth.users set deleted_at=null, email_confirmed_at=null");
+    await create().expect(409);
+    expect((await db.query("select * from orders")).rows).toEqual([]);
+  });
+
+  it("filtre avant pagination, privilégie le numéro de commande et retrouve le compte en cas de numéro absent", async () => {
+    await db.query(`insert into orders(order_id,assigned_email,status,payment_status,items,amount,customer_whatsapp)
+      select 'ORD-' || g,$1,'active','paid','[{"name":"Netflix"}]',600,
+      case when g=1 then null when g=2 then '05 55 12 34 56' else '+213655123456' end from generate_series(1,30) g`, [email]);
+    const page = await search(phone,"?limit=1&page=2&service=Netflix").expect(200);
+    expect(page.body.total).toBe(2);
+    expect(page.body.orders).toHaveLength(1);
+    expect((await search(phone,"?status=pending").expect(200)).body.total).toBe(0);
+    expect((await search(phone,"?service=Spotify").expect(200)).body.total).toBe(0);
+  });
+
+  it("limite les fonctions au serveur et fonctionne sous le rôle de l’API", async () => {
+    const grants = await db.query(`select proname from pg_proc
+      where proname in ('admin_phone_account_hint','admin_order_phone','create_admin_phone_order',
+        'phone_order_owner','phone_account_hint','order_contact_phone','dz_mobile')
+      and (has_function_privilege('anon',oid,'execute')
+        or has_function_privilege('authenticated',oid,'execute'))`);
+    expect(grants.rows).toEqual([]);
+    await db.exec("set role service_role");
+    try {
+      expect((await search().expect(200)).body.creation.email).toBe(email);
+      await create().expect(201);
+      expect((await search().expect(200)).body.total).toBe(1);
+    } finally {
+      await db.exec("reset role");
+    }
+  });
+
+  it("conserve les règles Snapchat et permet l’activation Spotify depuis le compte client", async () => {
+    const snap = { offer: "Snapchat+ 3 mois", expected_amount: 2000 };
+    await create(snap).expect(400);
+    await create({ ...snap, snapchat_friend_added: true, snapchat_username: "test.abc" }).expect(201);
+    await create({ offer: "Spotify Family 1 mois", expected_amount: 800 }).expect(201);
+    expect((await search().expect(200)).body.total).toBe(2);
+  });
+});

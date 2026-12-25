@@ -3,7 +3,7 @@ import { fulfillVerifiedPayment, type PayableOrder } from "../lib/paymentFulfill
 import { PARTNER_SCHEMA_READY } from "../config/partnerTiers";
 
 const WAITING_ORDER_LIMIT = 100;
-const ORDER_COLUMNS = "order_id, assigned_email, customer_user_id, amount, status, payment_status, promo_code_id, renewal_order_id, items, created_at";
+const ORDER_COLUMNS = "order_id, assigned_email, customer_user_id, amount, status, payment_status, promo_code_id, renewal_order_id, items, created_at, payment_confirmation_source";
 
 interface StockFulfillmentLogger {
   warn?: (details: unknown, message?: string) => void;
@@ -49,7 +49,7 @@ export async function fulfillPaidOrdersWaitingForStock(
     errors: 0,
   };
 
-  type StockOrder = PayableOrder & { created_at: string; partner_wallet_paid?: boolean };
+  type StockOrder = PayableOrder & { created_at: string; payment_confirmation_source?: string; partner_wallet_paid?: boolean };
   const { data, error } = await supabase
     .from("orders")
     .select(ORDER_COLUMNS + (PARTNER_SCHEMA_READY() ? ",partner_wallet_paid" : ""))
@@ -69,7 +69,9 @@ export async function fulfillPaidOrdersWaitingForStock(
       if (assigned >= required) continue;
       summary.checked += 1;
 
-      const result = await fulfillVerifiedPayment(order, order.partner_wallet_paid ? "partner_wallet" : "slickpay_reconcile", {
+      const source = order.partner_wallet_paid ? "partner_wallet"
+        : order.payment_confirmation_source === "baridimob" ? "baridimob" : "slickpay_reconcile";
+      const result = await fulfillVerifiedPayment(order, source, {
         paymentTransitioned: false,
       });
       if (result.waiting_for_stock) {

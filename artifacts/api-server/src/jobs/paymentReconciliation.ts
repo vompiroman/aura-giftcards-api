@@ -135,6 +135,10 @@ async function processPaymentCandidate(
 
   const provider = await fetchSlickPayInvoice(invoiceId, 10_000);
   const observation = await observeSlickPayPayment(order.order_id, invoiceId, provider);
+  if (observation.duplicateTransfer) {
+    summary.errors += 1;
+    return;
+  }
   if (["amount_missing", "amount_mismatch"].includes(observation.result)) {
     summary.errors += 1;
     const code = observation.result === "amount_missing" ? "SLICKPAY_AMOUNT_MISSING" : "SLICKPAY_AMOUNT_MISMATCH";
