@@ -1,10 +1,10 @@
-import { Router, type IRouter, Request } from "express";
+import { Router, type IRouter, Request, type Response } from "express";
 import rateLimit from "express-rate-limit";
 import crypto from "crypto";
 import { supabaseAuth as supabase, supabaseAdmin } from "../lib/supabase";
 import { ImapFlow } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
-import { computeCart } from "../config/prices";
+import { computeCart, PRICES } from "../config/prices";
 import { checkoutMeasurement } from "../lib/checkoutFunnel";
 import { runCleanupCycle, checkMailboxHealth } from "../jobs/imapCleanup";
 import { sameSecret } from "../lib/sameSecret";
@@ -742,7 +742,59 @@ router.get("/admin/orders-export.csv", orderReadLimiter, requireAdmin, async (re
   }
 });
 
-router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => {
+function adminPhone(value: unknown): string | null {
+  if (typeof value !== "string" || !/^[+0-9 .()/-]{9,32}$/.test(value)) return null;
+  const compact = value.replace(/[ .()/-]/g, "");
+  if (!/^(?:(?:[+]|00)?213)?0?[567]\d{8}$/.test(compact)) return null;
+  return normalizeAlgerianMobile(compact);
+}
+
+router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res): Promise<any> => {
+  const phone = adminPhone(req.body?.phone);
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const price = computeCart([{ name: req.body?.offer, quantity: 1 }]);
+  if (!phone || !CLIENT_ACCOUNT_EMAIL_RE.test(email) || email.length > 254
+      || req.body?.confirmed !== true || !price.ok || !req.adminUserId) {
+    return res.status(400).json({ error: "Vérifie le numéro, le compte et l’offre." });
+  }
+  if (price.amount !== req.body?.expected_amount) {
+    return res.status(409).json({ error: "Le tarif a changé. Relance la recherche." });
+  }
+  const item = price.cleanItems[0];
+  const snapchat = item.name.startsWith("Snapchat");
+  const username = normalizeSnapchatUsername(req.body?.snapchat_username);
+  if (snapchat && (!username || req.body?.snapchat_friend_added !== true)) {
+    return res.status(400).json({ error: "Vérifie le nom Snapchat et l’ajout de @aura-stream." });
+  }
+  // Spotify and Crunchyroll customers submit credentials themselves from
+  // My Orders after payment. Never take credentials or pricing from the admin.
+  try {
+    const { data, error } = await supabaseAdmin.rpc("create_admin_phone_order", {
+      p_order_id: "ORD-" + crypto.randomUUID(), p_admin: req.adminUserId, p_phone: phone,
+      p_email: email, p_amount: price.amount,
+      p_item: snapchat ? { ...item, snapchat_username: username, snapchat_friend_added: true } : item,
+    });
+    if (error?.message?.includes("PENDING_ORDER_LIMIT")) {
+      return res.status(409).json({ error: "Trop de paiements en attente. Réessayez dans 30 minutes." });
+    }
+    if (error) throw error;
+    if (data?.result === "account_required") {
+      return res.status(409).json({ error: "Indique l’e-mail confirmé d’un compte Aura Stream existant." });
+    }
+    if (data?.result === "duplicate") {
+      return res.status(409).json({ error: "Une commande identique attend déjà le paiement. Relance la recherche." });
+    }
+    if (data?.result !== "created") throw new Error("ORDER_NOT_CREATED");
+    return res.status(201).json({ order_id: data.order_id, amount: price.amount, status: "pending", payment_status: "unpaid" });
+  } catch {
+    return res.status(503).json({ error: "Création non confirmée. Relance la recherche avant de réessayer." });
+  }
+});
+
+router.get("/admin/all-orders", requireAdmin, listAdminOrders);
+router.post("/admin/orders-by-phone", requireAdmin, listAdminOrders);
+
+async function listAdminOrders(req: Request, res: Response): Promise<any> {
   try {
     const rawPage = Number.parseInt(String(req.query.page || "1"), 10);
     const rawPageSize = Number.parseInt(String(req.query.limit || req.query.page_size || "50"), 10);
@@ -756,6 +808,9 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
     const search = typeof req.query.search === "string"
       ? req.query.search.replace(/[^a-zA-Z0-9@._+\- ]/g, " ").trim().slice(0, 120)
       : "";
+    const phone = req.method === "POST" ? adminPhone(req.body?.phone) : null;
+    if (req.method === "POST" && !phone) return res.status(400).json({ error: "Numéro WhatsApp invalide." });
+    res.setHeader("Cache-Control", "private, no-store");
     const requestedService = typeof req.query.service === "string" ? req.query.service.trim() : "";
     const service = ["Netflix", "Spotify", "Crunchyroll", "Snapchat"].includes(requestedService) ? requestedService : "";
     const parseQueryDate = (value: unknown): string => {
@@ -791,7 +846,8 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
           query = query.gt("expires_at", now.toISOString()).lte("expires_at", threeDaysFromNow.toISOString());
         }
       }
-      if (search) query = query.or(`order_id.ilike.%${search}%,assigned_email.ilike.%${search}%`);
+      if (phone) query = query.eq("admin_order_phone", phone);
+      else if (search) query = query.or(`order_id.ilike.%${search}%,assigned_email.ilike.%${search}%`);
       if (dateFrom) query = query.gte("created_at", dateFrom);
       if (dateTo) query = query.lte("created_at", dateTo);
       // Filtered in the database (computed field admin_item_names) so that the
@@ -810,7 +866,13 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
       return;
     }
 
-    res.json({ orders: (data || []).map((order: any) => {
+    let creation;
+    if (phone && count === 0 && page === 1) {
+      const hint = await supabaseAdmin.rpc("admin_phone_account_hint", { p_phone: phone });
+      if (hint.error) throw hint.error;
+      creation = { phone, email: hint.data || "", offers: PRICES };
+    }
+    res.json({ creation, orders: (data || []).map((order: any) => {
       const adminItems = adminOrderItems(order.items);
       const { slickpay_invoice_id, payment_provider_status, payment_confirmed_at, ...display } = order;
       return {
@@ -824,7 +886,7 @@ router.get("/admin/all-orders", requireAdmin, async (req, res): Promise<any> => 
     req.log.error({ err }, "Unexpected error in GET /admin/all-orders");
     res.status(500).json({ error: "Erreur interne du serveur." });
   }
-});
+}
 
 router.post("/admin/confirm-baridimob", requireAdmin, confirmBaridiMob);
 

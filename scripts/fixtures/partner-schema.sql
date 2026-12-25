@@ -1,7 +1,8 @@
 create role anon; create role authenticated; create role service_role bypassrls;
 create schema auth;
 create table auth.users(
-  id uuid primary key, email text, email_confirmed_at timestamptz, created_at timestamptz default now()
+  id uuid primary key, email text, email_confirmed_at timestamptz, created_at timestamptz default now(),
+  raw_user_meta_data jsonb, deleted_at timestamptz
 );
 create table public.audit_logs (
   actor_user_id uuid, action text not null, target_type text, target_id text, details jsonb
