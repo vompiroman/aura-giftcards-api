@@ -69,27 +69,17 @@ describe("admin dashboard contract", () => {
   it("returns an inclusive custom revenue range in Algeria time", async () => {
     rpcMock.mockResolvedValue({
       data: {
-        summary: { revenue_total: 5000, average_order: 600 },
-        revenue_by_day: [],
+        summary: { revenue_total: 5000, average_order: 600, revenue_period: 1100, paid_orders_period: 2 },
+        revenue_by_day: [
+          { date: "2026-07-01", revenue: 600, sales: 1 },
+          { date: "2026-07-02", revenue: 500, sales: 1 },
+          { date: "2026-07-03", revenue: 0, sales: 0 },
+        ],
         stock: [{ service: "spotify", available: 0 }, { service: "Netflix", available: 3 },
           { service: "crunchyroll", available: 0 }],
       },
       error: null,
     });
-    const rangeMock = vi.fn(async () => ({
-      data: [
-        { amount: 600, created_at: "2026-06-30T23:30:00.000Z" },
-        { amount: 500, created_at: "2026-07-02T10:00:00.000Z" },
-      ],
-      error: null,
-    }));
-    const orderMock = vi.fn(() => ({ range: rangeMock }));
-    const ltMock = vi.fn(() => ({ order: orderMock }));
-    const gteMock = vi.fn(() => ({ lt: ltMock }));
-    const eqMock = vi.fn(() => ({ gte: gteMock }));
-    const selectMock = vi.fn(() => ({ eq: eqMock }));
-    fromMock.mockReturnValue({ select: selectMock });
-
     const app = express();
     app.use(adminDashboardRouter);
 
@@ -97,9 +87,8 @@ describe("admin dashboard contract", () => {
       .get("/admin/dashboard?start_date=2026-07-01&end_date=2026-07-03")
       .expect(200);
 
-    expect(rpcMock).toHaveBeenCalledWith("get_admin_dashboard_metrics", { p_days: 3 });
-    expect(gteMock).toHaveBeenCalledWith("created_at", "2026-06-30T23:00:00.000Z");
-    expect(ltMock).toHaveBeenCalledWith("created_at", "2026-07-03T23:00:00.000Z");
+    expect(rpcMock).toHaveBeenCalledWith("admin_dashboard_between", { p_start: "2026-07-01", p_end: "2026-07-03" });
+    expect(fromMock).not.toHaveBeenCalled();
     expect(response.body.stock).toEqual([{ service: "Netflix", available: 3 }]);
     expect(response.body).toMatchObject({
       period_days: 3,

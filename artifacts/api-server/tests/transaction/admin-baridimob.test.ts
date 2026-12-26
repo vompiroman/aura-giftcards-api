@@ -52,6 +52,48 @@ describe("Virement BaridiMob en administration", () => {
       'public.confirm_baridimob_payment(text,numeric,text,uuid,text)', 'execute') as allowed
       from pg_roles where rolname in ('anon','authenticated','service_role') order by rolname`);
     expect(permissions.rows.map((r: any) => r.allowed)).toEqual([false, false, true]);
+    const grants = await db.query(`select proname from pg_proc where proname in
+      ('confirm_dated_baridimob_payment','admin_dashboard_between','get_admin_dashboard_metrics')
+      and (has_function_privilege('anon',oid,'execute') or has_function_privilege('authenticated',oid,'execute'))`);
+    expect(grants.rows).toEqual([]);
+  });
+
+  it("refuse les dates impossibles ou futures sans encaisser le virement", async () => {
+    for (const received_on of [null, 42, "", "2026-02-29", "2026-1-12", "9999-12-31", "2025-10-01T00:00:00Z"]) {
+      await confirm({ received_on }).expect(400);
+    }
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    expect((await db.query("select count(*)::int as paid from orders where payment_status='paid'")).rows).toEqual([{paid:0}]);
+  });
+
+  it("synchronise encaissement, journal, export et revenus sans antidater la confirmation", async () => {
+    const received_on = "2025-01-31";
+    await db.exec("update orders set created_at='2025-02-05 09:00:00'; set role service_role");
+    try {
+      await confirm({ received_on }).expect(200);
+      await confirm({ order_id: "ORD-TEST-TWO", received_on: "2025-02-01" }).expect(409);
+      const range = await request(app).get("/api/admin/dashboard?start_date=2025-01-31&end_date=2025-02-01")
+        .set(session).expect(200);
+      expect(range.body.summary).toMatchObject({ revenue_total: 600, revenue_period: 600, paid_orders_period: 1 });
+      expect(range.body.revenue_by_day).toEqual([
+        {date: received_on, revenue: 600, sales: 1}, {date:"2025-02-01",revenue:0,sales:0},
+      ]);
+      const other = await request(app).get("/api/admin/dashboard?start_date=2025-02-05&end_date=2025-02-05")
+        .set(session).expect(200);
+      expect(other.body.summary.revenue_period).toBe(0);
+      const csv = await request(app).get("/api/admin/orders-export.csv").set(session).expect(200);
+      expect(csv.text).toContain("Date de réception BaridiMob");
+      expect(csv.text).toContain(received_on);
+    } finally { await db.exec("reset role"); }
+    expect((await db.query(`select baridimob_received_on::text as day, payment_confirmed_at > '2025-02-05' as later,
+      activated_at, expires_at from orders where payment_status='paid'`)).rows)
+      .toEqual([{day:received_on,later:true,activated_at:null,expires_at:null}]);
+    expect((await db.query("select details->>'received_on' as day from audit_logs where action='admin_baridimob_payment'")).rows)
+      .toEqual([{day:received_on}]);
+    await db.exec("update orders set payment_status='paid', created_at='2025-02-01 23:30:00' where order_id='ORD-TEST-TWO'");
+    const next = await request(app).get("/api/admin/dashboard?start_date=2025-02-02&end_date=2025-02-02")
+      .set(session).expect(200);
+    expect(next.body.summary).toMatchObject({revenue_total:1200,revenue_period:600,paid_orders_period:1});
   });
 
   it("vérifie le montant, la référence, la confirmation et le statut", async () => {
@@ -74,7 +116,7 @@ describe("Virement BaridiMob en administration", () => {
     await confirm({ order_id: "ORD-TEST-TWO", reference: "abc1234" }).expect(409);
     const events = await db.query("select * from audit_logs");
     expect(events.rows).toEqual([{ action: "admin_baridimob_payment", target_id: body.order_id,
-      actor_user_id: admin, target_type: "order", details: { amount: 600, currency: "DZD" } }]);
+      actor_user_id: admin, target_type: "order", details: { amount: 600, currency: "DZD", received_on: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) } }]);
     const list = await request(app).get("/api/admin/all-orders").set(session).expect(200);
     expect(list.body.orders).toEqual(expect.arrayContaining([
       expect.objectContaining({ order_id: body.order_id, payment_confirmation_source: "baridimob", can_confirm_baridimob: false }),
