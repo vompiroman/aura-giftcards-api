@@ -3,9 +3,11 @@ import type { Response } from "express";
 import type { AuthedRequest } from "../middleware/requireAdmin";
 import { supabaseAdmin } from "../lib/supabase";
 import { fetchSlickPayInvoice } from "../lib/slickpay";
+import { durationMonthsFromItems } from "../lib/payments";
+import { parseOrderItems } from "../lib/orderItems";
 import { fulfillVerifiedPayment } from "../lib/paymentFulfillment";
 
-export const transferColumns = "payment_confirmation_source, payment_confirmed_at, baridimob_received_on, payment_provider_status, slickpay_invoice_id";
+export const transferColumns = "payment_confirmation_source, payment_confirmed_at, baridimob_received_on, subscription_starts_on, payment_provider_status, slickpay_invoice_id";
 
 type Order = {
   status: string; payment_status: string; amount: number;
@@ -44,7 +46,7 @@ export async function confirmBaridiMob(req: AuthedRequest, res: Response) {
 
   try {
     const { data: order, error } = await supabaseAdmin.from("orders")
-      .select(`status, payment_status, amount, partner_wallet_paid, partner_wallet_refunded_at, ${transferColumns}`)
+      .select(`status, payment_status, amount, items, activation_revision, partner_wallet_paid, partner_wallet_refunded_at, ${transferColumns}`)
       .eq("order_id", order_id).maybeSingle();
     if (error) throw error;
     if (!order || !canConfirmTransfer(order) || Number(order.amount) !== amount) {
@@ -59,9 +61,9 @@ export async function confirmBaridiMob(req: AuthedRequest, res: Response) {
       }
     }
 
-    const procedure = received_on === undefined ? "confirm_baridimob_payment" : "confirm_dated_baridimob_payment";
-    const { data, error: paymentError } = await supabaseAdmin.rpc(procedure, {
-      ...(received_on !== undefined && { p_received_on: received_on }),
+    const { data, error: paymentError } = await supabaseAdmin.rpc("confirm_baridimob_subscription", {
+      p_received_on: received_on ?? null, p_revision: order.activation_revision,
+      p_months: durationMonthsFromItems(parseOrderItems(order.items)),
       p_order_id: order_id, p_amount: amount, p_admin: req.adminUserId,
       p_reference_hash: createHash("sha256").update(normalized).digest("hex"),
       p_invoice_id: order.slickpay_invoice_id,
@@ -77,6 +79,10 @@ export async function confirmBaridiMob(req: AuthedRequest, res: Response) {
       return res.status(409).json({ error: "La commande a changé. Actualise la page et réessaie." });
     }
 
+    // Historical payments must not consume current stock or transfer an expired profile.
+    if (Date.parse(data.order.expires_at) <= Date.now()) {
+      return res.json({ payment_status: "paid", order_status: "pending", subscription_expired: true, expires_at: data.order.expires_at });
+    }
     // A fulfillment problem must never invite the operator to book the payment again.
     try {
       const result = await fulfillVerifiedPayment(data.order, "baridimob", { paymentTransitioned: true });

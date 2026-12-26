@@ -53,7 +53,7 @@ describe("Virement BaridiMob en administration", () => {
       from pg_roles where rolname in ('anon','authenticated','service_role') order by rolname`);
     expect(permissions.rows.map((r: any) => r.allowed)).toEqual([false, false, true]);
     const grants = await db.query(`select proname from pg_proc where proname in
-      ('confirm_dated_baridimob_payment','admin_dashboard_between','get_admin_dashboard_metrics')
+      ('confirm_baridimob_subscription','confirm_dated_baridimob_payment','admin_dashboard_between','get_admin_dashboard_metrics')
       and (has_function_privilege('anon',oid,'execute') or has_function_privilege('authenticated',oid,'execute'))`);
     expect(grants.rows).toEqual([]);
   });
@@ -84,16 +84,52 @@ describe("Virement BaridiMob en administration", () => {
       const csv = await request(app).get("/api/admin/orders-export.csv").set(session).expect(200);
       expect(csv.text).toContain("Date de réception BaridiMob");
       expect(csv.text).toContain(received_on);
+      expect(csv.text).toContain("Début abonnement");
+      expect(csv.text).toContain("2025-02-28");
     } finally { await db.exec("reset role"); }
     expect((await db.query(`select baridimob_received_on::text as day, payment_confirmed_at > '2025-02-05' as later,
-      activated_at, expires_at from orders where payment_status='paid'`)).rows)
-      .toEqual([{day:received_on,later:true,activated_at:null,expires_at:null}]);
+      activated_at, subscription_starts_on::text as start, (expires_at at time zone 'Africa/Algiers')::text as expiry from orders where payment_status='paid'`)).rows)
+      .toEqual([{day:received_on,later:true,activated_at:null,start:received_on,expiry:"2025-02-28 00:00:00"}]);
     expect((await db.query("select details->>'received_on' as day from audit_logs where action='admin_baridimob_payment'")).rows)
       .toEqual([{day:received_on}]);
     await db.exec("update orders set payment_status='paid', created_at='2025-02-01 23:30:00' where order_id='ORD-TEST-TWO'");
     const next = await request(app).get("/api/admin/dashboard?start_date=2025-02-02&end_date=2025-02-02")
       .set(session).expect(200);
     expect(next.body.summary).toMatchObject({revenue_total:1200,revenue_period:600,paid_orders_period:1});
+  });
+
+  it.each([
+    ["2024-01-31", "Netflix Premium 1 mois", "2024-02-29"],
+    ["2024-02-29", "Spotify Family 1 an", "2025-02-28"],
+    ["2025-12-31", "Netflix Premium 2 mois", "2026-02-28"],
+  ])("borne le calendrier algérien pour %s et %s sans livrer de période expirée", async (received_on, name, end) => {
+    await db.query("update orders set items=$1 where order_id=$2", [JSON.stringify([{name}]), body.order_id]);
+    const result = await confirm({received_on, p_months: 8, expires_at:"2099-01-01"}).expect(200);
+    expect(result.body.subscription_expired).toBe(true);
+    expect(mocks.fulfill).not.toHaveBeenCalled();
+    expect(Date.parse(result.body.expires_at)).toBe(Date.parse(end + "T00:00:00+01:00"));
+    await request(app).post("/api/admin/update-order-status").set(session)
+      .send({order_id:body.order_id,status:"active"}).expect(409);
+  });
+
+  it("ne décale pas la fin lors de l’attribution différée d’un profil", async () => {
+    const received_on = new Date(Date.now() - 5*86400000).toISOString().slice(0,10);
+    await confirm({received_on}).expect(200);
+    const readPeriod = async () => (await db.query("select subscription_starts_on::text as start,expires_at from orders where order_id=$1",[body.order_id])).rows[0];
+    const period = await readPeriod();
+    expect(period.start).toBe(received_on);
+    const id = "55555555-5555-4555-8555-555555555555";
+    await db.query("insert into inventory(id,service,is_used) values($1,'Netflix',false)",[id]);
+    await request(app).post("/api/admin/inventory/"+id+"/assign").set(session).send({order_id:body.order_id}).expect(200);
+    expect(await readPeriod()).toEqual(period);
+  });
+
+  it("conserve les jours payés en cas de renouvellement anticipé", async () => {
+    await db.query("update orders set customer_user_id=$1", [admin]);
+    await db.exec(`update orders set status='active', payment_status='paid', expires_at='2025-03-30 23:00+00' where order_id='ORD-TEST-TWO';
+      update orders set renewal_order_id='ORD-TEST-TWO' where order_id='ORD-TEST-ONE'`);
+    const result = await confirm({ received_on:"2025-03-09" }).expect(200);
+    expect(Date.parse(result.body.expires_at)).toBe(Date.parse("2025-04-30T00:00:00+01:00"));
   });
 
   it("vérifie le montant, la référence, la confirmation et le statut", async () => {
@@ -182,8 +218,11 @@ describe("Virement BaridiMob en administration", () => {
     const { fulfillVerifiedPayment } = await vi.importActual<typeof import("../../src/lib/paymentFulfillment")>("../../src/lib/paymentFulfillment");
     mocks.fulfill.mockImplementationOnce(fulfillVerifiedPayment);
     await db.exec("insert into inventory(service, is_used, profile_name) values ('Netflix', false, 'Test')");
-    const result = await confirm().expect(200);
+    const received_on = new Date(Date.now()-7*86400000).toISOString().slice(0,10);
+    const result = await confirm({received_on}).expect(200);
     expect(result.body).toMatchObject({ payment_status: "paid", order_status: "active" });
+    const stored = (await db.query("select subscription_starts_on::text as start, (expires_at at time zone 'Africa/Algiers')=(subscription_starts_on + interval '1 month') as synced from orders where payment_status='paid'")).rows;
+    expect(stored).toEqual([{ start: received_on, synced: true }]);
     expect((await db.query("select assigned_order_id from inventory where is_used")).rows).toEqual([{ assigned_order_id: body.order_id }]);
   });
 

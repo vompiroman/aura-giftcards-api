@@ -62,6 +62,9 @@ export function subscriptionFollowUp(
   if (order.status === "completed") {
     return { label: "Déconnecté / clôturé", action: "Aucune action", expiresAt: "" };
   }
+  if (order.subscription_starts_on && order.status === "pending" && Date.parse(order.expires_at) <= now.getTime()) {
+    return { label: "Expiré", action: "Ne pas activer", expiresAt: order.expires_at };
+  }
   if (order.status === "pending") {
     return { label: "Activation en attente", action: itemService(item.name) === "Netflix"
       ? "Vérifier le stock ou finaliser l’activation" : "Finaliser l’activation", expiresAt: "" };
@@ -107,6 +110,7 @@ export function buildAdminOrdersCsv(orders: Array<Record<string, any>>, now = ne
     "Suivi",
     "Action recommandée",
     "Date de réception BaridiMob",
+    "Début abonnement",
   ];
   const rows: string[][] = [headers];
 
@@ -129,10 +133,13 @@ export function buildAdminOrdersCsv(orders: Array<Record<string, any>>, now = ne
         order.status || "pending",
         order.created_at || "",
         order.activated_at || "",
-        followUp.expiresAt,
+        order.subscription_starts_on && order.expires_at
+          ? new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Algiers" }).format(new Date(order.expires_at))
+          : followUp.expiresAt,
         followUp.label,
         followUp.action,
         order.baridimob_received_on || "",
+        order.subscription_starts_on || "",
       ].map((value) => String(value ?? "")));
     }
   }

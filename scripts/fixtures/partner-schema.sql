@@ -20,7 +20,7 @@ create table public.orders (
  purchase_email_requested_at timestamptz, purchase_email_sent_at timestamptz, meta_purchase_sent_at timestamptz,
  purchase_email_attempts integer not null default 0,
  created_at timestamp without time zone not null default (now() at time zone 'UTC'),
- expires_at timestamp without time zone, completed_at timestamptz, activated_at timestamptz
+ expires_at timestamptz, completed_at timestamptz, activated_at timestamptz
 );
 create table public.inventory(id uuid primary key default gen_random_uuid(), assigned_order_id text, is_used boolean,
   service text, account_email text, profile_name text, profile_pin text,

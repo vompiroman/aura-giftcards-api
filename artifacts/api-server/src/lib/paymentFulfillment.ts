@@ -15,6 +15,8 @@ export interface PayableOrder {
   payment_status: string;
   promo_code_id?: string | null;
   renewal_order_id?: string | null;
+  subscription_starts_on?: string | null;
+  expires_at?: string | null;
   items: any;
   amount: number;
 }
@@ -123,7 +125,7 @@ export async function fulfillVerifiedPayment(
     renewalBaseDate = renewedOrder.expires_at || renewalBaseDate;
   }
 
-  const expiresAt = expiresAtFromItems(
+  const expiresAt = order.subscription_starts_on && order.expires_at || expiresAtFromItems(
     Array.isArray(order.items) ? order.items : [],
     renewalBaseDate,
   );

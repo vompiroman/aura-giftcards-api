@@ -492,7 +492,7 @@ router.get("/my-orders", orderReadLimiter, async (req, res): Promise<any> => {
 
     const { data: orders, error } = await supabaseAdmin
       .from("orders")
-      .select("id, order_id, assigned_email, amount, status, payment_status, items, created_at, expires_at, activated_at")
+      .select("id, order_id, assigned_email, amount, status, payment_status, items, created_at, expires_at, activated_at, subscription_starts_on")
       .eq("customer_user_id", actor.id)
       .eq("payment_status", "paid")
       .in("status", ["pending", "active", "completed"])
@@ -542,7 +542,7 @@ router.get("/my-orders", orderReadLimiter, async (req, res): Promise<any> => {
         items: publicOrderItems(o.items),
         renewal_offer: renewalOffer(o),
         waiting_for_stock:
-          o.status === "pending" && o.payment_status === "paid" && netflixQuantity > assignedAccounts.length,
+          accessAvailable && o.status === "pending" && o.payment_status === "paid" && netflixQuantity > assignedAccounts.length,
         accounts: publicAccounts,
         // Kept for compatibility with clients deployed before multi-profile support.
         account: publicAccounts[0] || null,
@@ -709,7 +709,7 @@ router.get("/admin/orders-export.csv", orderReadLimiter, requireAdmin, async (re
     for (let offset = 0; offset < maxRows; offset += pageSize) {
       const { data, error } = await supabaseAdmin
         .from("orders")
-        .select("order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at, baridimob_received_on")
+        .select("order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at, baridimob_received_on, subscription_starts_on")
         .order("created_at", { ascending: false })
         .range(offset, offset + pageSize - 1);
       if (error) {
@@ -994,7 +994,7 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
 
     let { data: currentOrder, error: currentOrderError } = await supabaseAdmin
       .from("orders")
-      .select("order_id, admin_phone_guest, assigned_email, status, payment_status, promo_code_id, items, amount, expires_at, activated_at, activation_revision")
+      .select("order_id, admin_phone_guest, assigned_email, status, payment_status, promo_code_id, items, amount, expires_at, activated_at, subscription_starts_on, activation_revision")
       .eq("order_id", order_id)
       .single();
     if (currentOrderError || !currentOrder) return res.status(404).json({ error: "Commande introuvable." });
@@ -1004,6 +1004,9 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
       return res.status(409).json({ error: "Impossible d'activer une commande dont le paiement n'est pas confirmé." });
     }
     if (status === "active") {
+      if (currentOrder.subscription_starts_on && Date.parse(currentOrder.expires_at) <= Date.now()) {
+        return res.status(409).json({ error: "La période de cet abonnement est déjà terminée." });
+      }
       const parsedItems = parseOrderItems(currentOrder.items);
       const netflixQuantity = parsedItems.reduce((total: number, item: any) => {
         const name = String(item?.name || item?.service || "").toLowerCase();
@@ -1677,14 +1680,15 @@ router.get("/admin/inventory/:id/assignment-options", requireAdmin, async (req: 
 
     const { data: orders, error: ordersError } = await supabaseAdmin
       .from("orders")
-      .select("order_id, assigned_email, status, payment_status, amount, items, created_at, expires_at, renewal_order_id")
+      .select("order_id, assigned_email, status, payment_status, amount, items, created_at, expires_at, subscription_starts_on, renewal_order_id")
       .eq("status", "pending")
       .eq("payment_status", "paid")
       .order("created_at", { ascending: true })
       .limit(200);
     if (ordersError) throw ordersError;
 
-    const candidates = (orders || []).filter((order: any) => netflixQuantity(order.items) > 0);
+    const candidates = (orders || []).filter((order: any) => netflixQuantity(order.items) > 0
+      && (!order.subscription_starts_on || Date.parse(order.expires_at) > Date.now()));
     const orderIds = candidates.map((order: any) => String(order.order_id));
     const assignedByOrder = new Map<string, number>();
     if (orderIds.length > 0) {
@@ -1736,7 +1740,7 @@ router.post("/admin/inventory/:id/assign", requireAdmin, async (req: AuthedReque
   try {
     const { data: order, error: orderError } = await supabaseAdmin
       .from("orders")
-      .select("order_id, customer_user_id, status, payment_status, items, renewal_order_id")
+      .select("order_id, customer_user_id, status, payment_status, items, renewal_order_id, subscription_starts_on, expires_at")
       .eq("order_id", orderId)
       .maybeSingle();
     if (orderError) throw orderError;
@@ -1767,7 +1771,10 @@ router.post("/admin/inventory/:id/assign", requireAdmin, async (req: AuthedReque
       renewalBaseDate = sourceOrder.expires_at || renewalBaseDate;
     }
 
-    const expiresAt = expiresAtFromItems(parseOrderItems(order.items), renewalBaseDate);
+    const expiresAt = order.subscription_starts_on ? order.expires_at : expiresAtFromItems(parseOrderItems(order.items), renewalBaseDate);
+    if (Date.parse(expiresAt) <= Date.now()) {
+      return res.status(409).json({ error: "La période de cet abonnement est déjà terminée." });
+    }
     const { data: assignment, error: assignmentError } = await supabaseAdmin.rpc("assign_inventory_manually", {
       p_inventory_id: inventoryId,
       p_order_id: orderId,
