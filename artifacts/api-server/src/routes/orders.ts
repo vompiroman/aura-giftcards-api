@@ -742,6 +742,27 @@ router.get("/admin/orders-export.csv", orderReadLimiter, requireAdmin, async (re
   }
 });
 
+const customerIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const customerLookupLimiter = rateLimit({ windowMs: 60000, max: 120, standardHeaders: true, legacyHeaders: false });
+
+router.post("/admin/customer-suggestions", requireAdmin, customerLookupLimiter, async (req, res): Promise<any> => {
+  res.setHeader("Cache-Control", "private, no-store");
+  const input = typeof req.body?.prefix === "string" ? req.body.prefix.trim().toLowerCase() : "";
+  const digits = /^(?:(?:[+]|00)?213)?0?([567]\d{2,8})$/.exec(input.replace(/[ .()/-]/g, ""));
+  if (input.length < 3 || input.length > 254 || (!digits && (/^[+0-9 .()/-]+$/.test(input) || /\s/.test(input)))) {
+    return res.json({ customers: [] });
+  }
+  try {
+    const { data, error } = await supabaseAdmin.rpc("admin_customer_suggestions", {
+      p_prefix: digits ? "+213" + digits[1] : input, p_is_phone: Boolean(digits),
+    });
+    if (error || !Array.isArray(data)) throw new Error("SUGGESTIONS_UNAVAILABLE");
+    return res.json({ customers: data });
+  } catch {
+    return res.status(503).json({ error: "Suggestions indisponibles." });
+  }
+});
+
 function adminPhone(value: unknown): string | null {
   if (typeof value !== "string" || !/^[+0-9 .()/-]{9,32}$/.test(value)) return null;
   const compact = value.replace(/[ .()/-]/g, "");
@@ -752,6 +773,10 @@ function adminPhone(value: unknown): string | null {
 router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res): Promise<any> => {
   const phone = adminPhone(req.body?.phone);
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const owner = req.body?.customer_user_id;
+  if (owner !== undefined && (typeof owner !== "string" || !customerIdPattern.test(owner))) {
+    return res.status(400).json({ error: "Compte client invalide." });
+  }
   const price = computeCart([{ name: req.body?.offer, quantity: 1 }]);
   if (!phone || !CLIENT_ACCOUNT_EMAIL_RE.test(email) || email.length > 254
       || req.body?.confirmed !== true || !price.ok || !req.adminUserId) {
@@ -769,11 +794,15 @@ router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res):
   // Spotify and Crunchyroll customers submit credentials themselves from
   // My Orders after payment. Never take credentials or pricing from the admin.
   try {
-    const { data, error } = await supabaseAdmin.rpc("create_admin_phone_order", {
+    const { data, error } = await supabaseAdmin.rpc(owner ? "create_admin_selected_order" : "create_admin_phone_order", {
+      ...(owner && { p_owner: owner }),
       p_order_id: "ORD-" + crypto.randomUUID(), p_admin: req.adminUserId, p_phone: phone,
       p_email: email, p_amount: price.amount,
       p_item: snapchat ? { ...item, snapchat_username: username, snapchat_friend_added: true } : item,
     });
+    if (error?.message?.includes("ACCOUNT_CHANGED") || data?.result === "account_changed") {
+      return res.status(409).json({ error: "Le compte a changé. Sélectionne à nouveau le client." });
+    }
     if (error?.message?.includes("PENDING_ORDER_LIMIT")) {
       return res.status(409).json({ error: "Trop de paiements en attente. Réessayez dans 30 minutes." });
     }
@@ -793,6 +822,7 @@ router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res):
 
 router.get("/admin/all-orders", requireAdmin, listAdminOrders);
 router.post("/admin/orders-by-phone", requireAdmin, listAdminOrders);
+router.post("/admin/orders-by-customer", requireAdmin, listAdminOrders);
 
 async function listAdminOrders(req: Request, res: Response): Promise<any> {
   try {
@@ -808,8 +838,13 @@ async function listAdminOrders(req: Request, res: Response): Promise<any> {
     const search = typeof req.query.search === "string"
       ? req.query.search.replace(/[^a-zA-Z0-9@._+\- ]/g, " ").trim().slice(0, 120)
       : "";
-    const phone = req.method === "POST" ? adminPhone(req.body?.phone) : null;
-    if (req.method === "POST" && !phone) return res.status(400).json({ error: "Numéro WhatsApp invalide." });
+    const byCustomer = req.route.path === "/admin/orders-by-customer";
+    const owner = byCustomer ? req.body?.customer_user_id : null;
+    if (byCustomer && (typeof owner !== "string" || !customerIdPattern.test(owner))) {
+      return res.status(400).json({ error: "Compte client invalide." });
+    }
+    const phone = req.method === "POST" && !byCustomer ? adminPhone(req.body?.phone) : null;
+    if (req.method === "POST" && !byCustomer && !phone) return res.status(400).json({ error: "Numéro WhatsApp invalide." });
     res.setHeader("Cache-Control", "private, no-store");
     const requestedService = typeof req.query.service === "string" ? req.query.service.trim() : "";
     const service = ["Netflix", "Spotify", "Crunchyroll", "Snapchat"].includes(requestedService) ? requestedService : "";
@@ -846,7 +881,8 @@ async function listAdminOrders(req: Request, res: Response): Promise<any> {
           query = query.gt("expires_at", now.toISOString()).lte("expires_at", threeDaysFromNow.toISOString());
         }
       }
-      if (phone) query = query.eq("admin_order_phone", phone);
+      if (owner) query = query.eq("customer_user_id", owner);
+      else if (phone) query = query.eq("admin_order_phone", phone);
       else if (search) query = query.or(`order_id.ilike.%${search}%,assigned_email.ilike.%${search}%`);
       if (dateFrom) query = query.gte("created_at", dateFrom);
       if (dateTo) query = query.lte("created_at", dateTo);
@@ -867,7 +903,9 @@ async function listAdminOrders(req: Request, res: Response): Promise<any> {
     }
 
     let creation;
-    if (phone && count === 0 && page === 1) {
+    if (owner && count === 0 && page === 1) {
+      creation = { customer_user_id: owner, offers: PRICES };
+    } else if (phone && count === 0 && page === 1) {
       const hint = await supabaseAdmin.rpc("admin_phone_account_hint", { p_phone: phone });
       if (hint.error) throw hint.error;
       creation = { phone, email: hint.data || "", offers: PRICES };
