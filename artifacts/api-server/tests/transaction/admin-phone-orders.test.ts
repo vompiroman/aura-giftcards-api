@@ -37,7 +37,7 @@ describe("Commandes par téléphone", () => {
   });
 
   it("protège recherche et création par MFA et valide les numéros complets", async () => {
-    for (const path of ["orders-by-phone", "phone-order"]) {
+    for (const path of ["orders-by-phone", "phone-order", "orders-by-customer", "customer-suggestions"]) {
       await request(app).post("/api/admin/" + path).send(body).expect(401);
       await request(app).post("/api/admin/" + path).set("Authorization", `Bearer ${adminTestToken(admin, "aal1")}`).send(body).expect(403);
     }
@@ -108,7 +108,7 @@ describe("Commandes par téléphone", () => {
   it("limite les fonctions au serveur et fonctionne sous le rôle de l’API", async () => {
     const grants = await db.query(`select proname from pg_proc
       where proname in ('admin_phone_account_hint','admin_order_phone','create_admin_phone_order',
-        'phone_order_owner','phone_account_hint','order_contact_phone','dz_mobile')
+        'phone_order_owner','phone_account_hint','order_contact_phone','dz_mobile','admin_customer_suggestions','create_admin_selected_order')
       and (has_function_privilege('anon',oid,'execute')
         or has_function_privilege('authenticated',oid,'execute'))`);
     expect(grants.rows).toEqual([]);
@@ -120,6 +120,45 @@ describe("Commandes par téléphone", () => {
     } finally {
       await db.exec("reset role");
     }
+  });
+
+  const suggest = async (prefix: string) => {
+    const response = await request(app).post("/api/admin/customer-suggestions").set(auth).send({ prefix }).expect(200);
+    expect(response.headers["cache-control"]).toContain("no-store");
+    return response.body.customers;
+  };
+
+  it("suggère les comptes confirmés par préfixe sans exposer les autres métadonnées", async () => {
+    await db.query("update auth.users set raw_user_meta_data=$1", [JSON.stringify({ full_name: "Client Test", phone, extra: "private" })]);
+    await db.exec("set role service_role");
+    try {
+      for (const prefix of ["+213555", "0555", "00213 555", "CLI", "client@exam"]) {
+        expect(await suggest(prefix)).toEqual([{ id: owner, email, phone, name: "Client Test" }]);
+      }
+      for (const prefix of ["cl", "055", "+21355", "%_%", "ient", "0776"]) expect(await suggest(prefix)).toEqual([]);
+      await create({ customer_user_id: owner }).expect(201);
+    } finally { await db.exec("reset role"); }
+    await db.exec("update auth.users set raw_user_meta_data='{}'");
+    expect(await suggest("+213555")).toMatchObject([{ phone, email }]);
+    await db.exec("update auth.users set deleted_at=now()");
+    expect(await suggest("cli")).toEqual([]);
+    await db.exec("update auth.users set deleted_at=null,email_confirmed_at=null");
+    expect(await suggest("cli")).toEqual([]);
+  });
+
+  it("isole les commandes du compte choisi et refuse un destinataire différent", async () => {
+    await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,'client2@example.invalid',now(),$2)",
+      [admin, JSON.stringify({ phone })]);
+    expect(await suggest("0555")).toHaveLength(2);
+    const byAccount = (id: string) => request(app).post("/api/admin/orders-by-customer").set(auth).send({ customer_user_id: id });
+    await byAccount("").expect(400);
+    await create({ customer_user_id: admin }).expect(409);
+    expect((await byAccount(owner).expect(200)).body.creation.customer_user_id).toBe(owner);
+    await create({ customer_user_id: owner }).expect(201);
+    expect((await byAccount(admin).expect(200)).body.total).toBe(0);
+    expect((await byAccount(owner).expect(200)).body.orders).toMatchObject([{ assigned_email: email }]);
+    await db.exec("insert into auth.users(id,email,email_confirmed_at) select gen_random_uuid(),'client'||g||'@example.invalid',now() from generate_series(3,10) g");
+    expect(await suggest("cli")).toHaveLength(6);
   });
 
   it("conserve les règles Snapchat et permet l’activation Spotify depuis le compte client", async () => {
