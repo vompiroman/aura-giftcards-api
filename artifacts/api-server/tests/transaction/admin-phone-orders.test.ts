@@ -26,6 +26,7 @@ describe("Commandes par téléphone", () => {
     db = await openPaymentDatabase(process.env.PGLITE_ENTRY!);
     await db.exec(`create trigger orders_queue_purchase_confirmation_email before insert or update of payment_status
       on public.orders for each row execute function public.queue_purchase_confirmation_email()`);
+    await db.exec("grant update(assigned_user_id) on public.inventory to service_role");
     const fixture = fixtureDatabase(db);
     mock.from.mockImplementation(fixture.from);
     mock.rpc.mockImplementation(fixture.rpc);
@@ -39,7 +40,7 @@ describe("Commandes par téléphone", () => {
   });
 
   it("protège recherche et création par MFA et valide les numéros complets", async () => {
-    for (const path of ["orders-by-phone", "phone-order", "orders-by-customer", "customer-suggestions"]) {
+    for (const path of ["orders-by-phone", "phone-order", "orders-by-customer", "customer-suggestions", "link-guest-orders"]) {
       await request(app).post("/api/admin/" + path).send(body).expect(401);
       await request(app).post("/api/admin/" + path).set("Authorization", `Bearer ${adminTestToken(admin, "aal1")}`).send(body).expect(403);
     }
@@ -121,6 +122,74 @@ describe("Commandes par téléphone", () => {
     await activate(true).expect(200);
   });
 
+  const guest = { guest: true, email: "" };
+  const matches = () => request(app).get("/api/admin/all-orders?matches=1&limit=1").set(auth);
+  const link = (match: unknown) => request(app).post("/api/admin/link-guest-orders").set(auth).send({ match, confirmed: true });
+
+  it("retrouve les commandes antérieures, sans accès avant le clic admin ni modification du paiement", async () => {
+    await db.exec("delete from auth.users; insert into inventory(service,is_used,profile_name) values('Netflix',false,'Test')");
+    const first = (await create(guest).expect(201)).body.order_id;
+    await request(app).post("/api/admin/confirm-baridimob").set(auth)
+      .send({ order_id: first, reference: "LINK-123456", verified: true, amount: 600 }).expect(200);
+    const second = (await create(guest).expect(201)).body.order_id;
+    expect((await matches().expect(200)).body.guest_matches).toEqual([]);
+    await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,$2,now(),$3)",
+      [owner,email,JSON.stringify({phone:"00213 555 123 456"})]);
+    await db.exec(`insert into orders(order_id,customer_whatsapp,admin_phone_guest,status,payment_status,amount,items)
+      values('ORD-CANCELLED','+213555123456',true,'cancelled','paid',600,'[]'),
+            ('ORD-LATER','+213555123456',true,'pending','unpaid',600,'[]');
+      update orders set created_at=created_at+interval '1 day' where order_id='ORD-LATER'`);
+    const myOrders = async () => {
+      mock.getUser.mockResolvedValueOnce({ data: { user: { id: owner, email } } });
+      return (await request(app).get("/api/my-orders").set(auth).expect(200)).body.orders;
+    };
+    expect(await myOrders()).toEqual([]);
+    const match = { phone, email, customer_user_id: owner, order_ids: [first,second].sort() };
+    await db.exec("set role service_role");
+    try {
+      expect((await matches().expect(200)).body.guest_matches).toEqual([match]);
+      const byAccount = await request(app).post("/api/admin/orders-by-customer?matches=1").set(auth).send({ customer_user_id: owner }).expect(200);
+      expect(byAccount.body.guest_matches).toEqual([match]);
+      expect((await search("0555123456","?matches=1").expect(200)).body.guest_matches).toEqual([match]);
+      expect((await search("0655123456","?matches=1").expect(200)).body.guest_matches).toEqual([]);
+      await link({ ...match, order_ids: [first] }).expect(409);
+      await link({ ...match, customer_user_id: admin }).expect(409);
+      await link({ ...match, email: "other@example.invalid" }).expect(409);
+      const responses = await Promise.all([link(match),link(match)]);
+      expect(responses.map(r=>r.status).sort()).toEqual([200,409]);
+      expect(responses.find(r=>r.status===200)?.body.linked).toBe(2);
+      expect((await matches().expect(200)).body.guest_matches).toEqual([]);
+    } finally { await db.exec("reset role"); }
+    expect(await myOrders()).toMatchObject([{ order_id: first, status: "active", payment_status: "paid", accounts: [{profile_name:"Test"}] }]);
+    expect((await db.query("select assigned_user_id,assigned_order_id from inventory")).rows)
+      .toEqual([{assigned_user_id:email,assigned_order_id:first}]);
+    expect((await db.query("select order_id from orders where admin_phone_guest order by order_id")).rows)
+      .toEqual([{order_id:"ORD-CANCELLED"},{order_id:"ORD-LATER"}]);
+    expect((await db.query("select payment_status,assigned_email,purchase_email_requested_at from orders where order_id=$1",[second])).rows)
+      .toEqual([{payment_status:"unpaid",assigned_email:email,purchase_email_requested_at:null}]);
+    expect((await db.query("select actor_user_id from audit_logs where action='admin_guest_order_link'")).rows)
+      .toEqual([{actor_user_id:admin},{actor_user_id:admin}]);
+  });
+
+  it("bloque les numéros partagés, les comptes supprimés et les correspondances périmées", async () => {
+    await create(guest).expect(201);
+    await db.exec("update auth.users set created_at=now()");
+    const [match] = (await matches().expect(200)).body.guest_matches;
+    expect(match.email).toBe(email);
+    await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,'other@example.invalid',now(),$2)",
+      [admin, JSON.stringify({phone:"05 55 12 34 56"})]);
+    expect((await matches().expect(200)).body.guest_matches).toEqual([{phone,ambiguous:true}]);
+    await link(match).expect(409);
+    await db.query("delete from auth.users where id=$1",[admin]);
+    await db.exec("update auth.users set email_confirmed_at=null");
+    await link(match).expect(409);
+    await db.exec("update auth.users set email_confirmed_at=now(),deleted_at=now()");
+    await link(match).expect(409);
+    await db.exec("update auth.users set deleted_at=null,raw_user_meta_data='{}'");
+    await link(match).expect(409);
+    expect((await db.query("select customer_user_id from orders")).rows).toEqual([{customer_user_id:null}]);
+  });
+
   it("refuse toute liaison sans e-mail confirmé et ne choisit pas un compte arbitrairement", async () => {
     await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,'other@example.invalid',now(),$2)",
       [admin, JSON.stringify({ phone: "0555123456" })]);
@@ -146,7 +215,7 @@ describe("Commandes par téléphone", () => {
 
   it("limite les fonctions au serveur et fonctionne sous le rôle de l’API", async () => {
     const grants = await db.query(`select proname from pg_proc
-      where proname in ('admin_phone_account_hint','admin_order_phone','create_admin_phone_order','create_admin_guest_phone_order',
+      where proname in ('guest_order_matches','admin_guest_order_matches','admin_link_guest_orders','admin_phone_account_hint','admin_order_phone','create_admin_phone_order','create_admin_guest_phone_order',
         'phone_order_owner','phone_account_hint','order_contact_phone','dz_mobile','admin_customer_suggestions','create_admin_selected_order')
       and (has_function_privilege('anon',oid,'execute')
         or has_function_privilege('authenticated',oid,'execute'))`);
