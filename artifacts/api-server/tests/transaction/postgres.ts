@@ -54,7 +54,8 @@ export function fixtureDatabase(db: Db, options: { maxRows?: number } = {}) {
           : undefined;
         // PostgREST delivers timestamps as JSON strings.
         const rows = result.rows.map(row => Object.fromEntries(Object.entries(row).map(
-          ([name, value]) => [name, value instanceof Date ? value.toISOString() : value],
+          ([name, value]) => [name, value instanceof Date ? (["subscription_starts_on","baridimob_received_on"].includes(name)
+            ? value.toISOString().slice(0,10) : value.toISOString()) : value],
         )));
         if (single && (rows.length > 1 || (required && !rows.length))) {
           return { data: null, error: { code: "PGRST116" } };
@@ -141,6 +142,7 @@ export async function openPaymentDatabase(entry: string) {
   const files = [
     "scripts/fixtures/partner-schema.sql",
     "supabase/migrations/20260824110902_atomic_slickpay_observations.sql",
+    "supabase/migrations/20260926142843_manual_inventory_assignment.sql",
     "supabase/migrations/20261114193941_partner_program.sql",
     "supabase/migrations/20261126184135_order_activation_revision.sql",
     "supabase/migrations/20261126185526_link_orders_to_customer_identity.sql",
@@ -158,6 +160,7 @@ export async function openPaymentDatabase(entry: string) {
     "supabase/migrations/20261226181601_admin_guest_phone_order.sql",
     "supabase/migrations/20261226182918_link_guest_orders.sql",
     "supabase/migrations/20261226225022_baridimob_received_date.sql",
+    "supabase/migrations/20261226230351_baridimob_subscription_dates.sql",
   ];
   try {
     await db.exec("create schema cron; create function cron.schedule(text,text,text) returns bigint language sql as 'select 1::bigint'");
