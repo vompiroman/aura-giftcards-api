@@ -778,7 +778,11 @@ router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res):
     return res.status(400).json({ error: "Compte client invalide." });
   }
   const price = computeCart([{ name: req.body?.offer, quantity: 1 }]);
-  if (!phone || !CLIENT_ACCOUNT_EMAIL_RE.test(email) || email.length > 254
+  const guest = req.body?.guest === true;
+  const validRecipient = guest
+    ? owner === undefined && (req.body.email === undefined || (typeof req.body.email === "string" && !email))
+    : CLIENT_ACCOUNT_EMAIL_RE.test(email) && email.length <= 254;
+  if (!phone || !validRecipient
       || req.body?.confirmed !== true || !price.ok || !req.adminUserId) {
     return res.status(400).json({ error: "Vérifie le numéro, le compte et l’offre." });
   }
@@ -791,13 +795,14 @@ router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res):
   if (snapchat && (!username || req.body?.snapchat_friend_added !== true)) {
     return res.status(400).json({ error: "Vérifie le nom Snapchat et l’ajout de @aura-stream." });
   }
-  // Spotify and Crunchyroll customers submit credentials themselves from
-  // My Orders after payment. Never take credentials or pricing from the admin.
+  // A missing or invalid account must never silently become a guest order.
+  const procedure = guest ? "create_admin_guest_phone_order"
+    : owner ? "create_admin_selected_order" : "create_admin_phone_order";
   try {
-    const { data, error } = await supabaseAdmin.rpc(owner ? "create_admin_selected_order" : "create_admin_phone_order", {
+    const { data, error } = await supabaseAdmin.rpc(procedure, {
       ...(owner && { p_owner: owner }),
       p_order_id: "ORD-" + crypto.randomUUID(), p_admin: req.adminUserId, p_phone: phone,
-      p_email: email, p_amount: price.amount,
+      ...(!guest && { p_email: email }), p_amount: price.amount,
       p_item: snapchat ? { ...item, snapchat_username: username, snapchat_friend_added: true } : item,
     });
     if (error?.message?.includes("ACCOUNT_CHANGED") || data?.result === "account_changed") {
@@ -866,7 +871,7 @@ async function listAdminOrders(req: Request, res: Response): Promise<any> {
     const buildOrdersQuery = () => {
       let query = supabaseAdmin
         .from("orders")
-        .select("id, order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at, " + transferColumns
+        .select("id, order_id, admin_phone_guest, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at, " + transferColumns
           + (PARTNER_SCHEMA_READY() ? ",partner_wallet_paid,partner_wallet_refunded_at" : ""), { count: "exact" })
         .order(selectedSort.column, { ascending: selectedSort.ascending })
         // Orders sharing a date or an amount keep one order from page to page.
@@ -957,11 +962,12 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
 
     let { data: currentOrder, error: currentOrderError } = await supabaseAdmin
       .from("orders")
-      .select("order_id, assigned_email, status, payment_status, promo_code_id, items, amount, expires_at, activated_at, activation_revision")
+      .select("order_id, admin_phone_guest, assigned_email, status, payment_status, promo_code_id, items, amount, expires_at, activated_at, activation_revision")
       .eq("order_id", order_id)
       .single();
     if (currentOrderError || !currentOrder) return res.status(404).json({ error: "Commande introuvable." });
 
+    let guestActivation = false;
     if (status === "active" && currentOrder.payment_status !== "paid") {
       return res.status(409).json({ error: "Impossible d'activer une commande dont le paiement n'est pas confirmé." });
     }
@@ -983,7 +989,12 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
           return res.status(409).json({ error: "Impossible d'activer Netflix sans profil attribué." });
         }
       }
-      if (!manualActivationReady(currentOrder.items)) {
+      guestActivation = currentOrder.admin_phone_guest === true && parsedItems.length === 1
+        && /^(Spotify|Crunchyroll)\b/i.test(parsedItems[0]?.name || "");
+      if (guestActivation && req.body.guest_activation_confirmed !== true) {
+        return res.status(409).json({ error: "Confirme que le service a été activé pour ce client sans compte." });
+      }
+      if (!guestActivation && !manualActivationReady(currentOrder.items)) {
         return res.status(409).json({ error: "Les informations du compte doivent être reçues avant l’activation." });
       }
     }
@@ -1057,7 +1068,7 @@ router.post("/admin/update-order-status", requireAdmin, async (req: AuthedReques
       actorUserId: req.adminUserId,
       targetType: "order",
       targetId: order_id,
-      details: { status },
+      details: { status, ...(guestActivation && { guest_activation_confirmed: true }) },
     });
     res.json({ success: true, status: status });
   } catch (err) {

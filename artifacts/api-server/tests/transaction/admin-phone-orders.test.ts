@@ -24,6 +24,8 @@ let db: Awaited<ReturnType<typeof openPaymentDatabase>>;
 describe("Commandes par téléphone", () => {
   beforeAll(async () => {
     db = await openPaymentDatabase(process.env.PGLITE_ENTRY!);
+    await db.exec(`create trigger orders_queue_purchase_confirmation_email before insert or update of payment_status
+      on public.orders for each row execute function public.queue_purchase_confirmation_email()`);
     const fixture = fixtureDatabase(db);
     mock.from.mockImplementation(fixture.from);
     mock.rpc.mockImplementation(fixture.rpc);
@@ -76,13 +78,50 @@ describe("Commandes par téléphone", () => {
     await confirm().expect(200);
     await confirm().expect(409);
     expect(await assignments()).toEqual([{ assigned_order_id: order.order_id }]);
+    expect((await db.query("select purchase_email_requested_at is not null as queued from orders")).rows).toEqual([{ queued: true }]);
     expect((await search().expect(200)).body.orders).toMatchObject([{
       order_id: order.order_id, payment_status: "paid", status: "active",
       payment_confirmation_source: "baridimob", can_confirm_baridimob: false,
     }]);
   });
 
-  it("ne choisit pas un compte arbitrairement et ne crée rien sans e-mail confirmé", async () => {
+  it("crée sans e-mail, même si le numéro est partagé, sans rattacher de compte ni envoyer de mail", async () => {
+    const guest = { guest: true, email: undefined };
+    await create({ email: "" }).expect(400);
+    await create({ ...guest, customer_user_id: owner }).expect(400);
+    await create({ guest: true }).expect(400);
+    await create({ ...guest, email: 12 }).expect(400);
+    await db.exec("insert into inventory(service, is_used, profile_name) values ('Netflix', false, 'Test')");
+    await db.exec("set role service_role");
+    let order_id: string;
+    try {
+      order_id = (await create(guest).expect(201)).body.order_id;
+      await create({ ...guest, email: " " }).expect(409);
+      const account = await request(app).post("/api/admin/orders-by-customer").set(auth).send({ customer_user_id: owner }).expect(200);
+      expect(account.body.total).toBe(0);
+      expect((await search().expect(200)).body.orders).toMatchObject([{
+        order_id, admin_phone_guest: true, customer_whatsapp: phone, assigned_email: null, payment_status: "unpaid",
+      }]);
+    } finally { await db.exec("reset role"); }
+    await request(app).post("/api/admin/confirm-baridimob").set(auth)
+      .send({ order_id, reference: "GUEST-123456", verified: true, amount: 600 }).expect(200);
+    expect((await db.query("select status,customer_user_id,assigned_email,purchase_email_requested_at from orders")).rows)
+      .toEqual([{ status: "active", customer_user_id: null, assigned_email: null, purchase_email_requested_at: null }]);
+    expect((await db.query("select assigned_order_id from inventory where is_used")).rows).toEqual([{ assigned_order_id: order_id }]);
+  });
+
+  it("demande confirmation pour l’activation manuelle sans compte après paiement", async () => {
+    const { order_id } = (await create({ guest: true, email: "", offer: "Spotify Family 1 mois", expected_amount: 800 }).expect(201)).body;
+    const activate = (confirmed: boolean) => request(app).post("/api/admin/update-order-status").set(auth)
+      .send({ order_id, status: "active", guest_activation_confirmed: confirmed });
+    await activate(true).expect(409);
+    await request(app).post("/api/admin/confirm-baridimob").set(auth)
+      .send({ order_id, reference: "GUEST-123457", verified: true, amount: 800 }).expect(200);
+    await activate(false).expect(409);
+    await activate(true).expect(200);
+  });
+
+  it("refuse toute liaison sans e-mail confirmé et ne choisit pas un compte arbitrairement", async () => {
     await db.query("insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values($1,'other@example.invalid',now(),$2)",
       [admin, JSON.stringify({ phone: "0555123456" })]);
     expect((await search().expect(200)).body.creation.email).toBe("");
@@ -107,7 +146,7 @@ describe("Commandes par téléphone", () => {
 
   it("limite les fonctions au serveur et fonctionne sous le rôle de l’API", async () => {
     const grants = await db.query(`select proname from pg_proc
-      where proname in ('admin_phone_account_hint','admin_order_phone','create_admin_phone_order',
+      where proname in ('admin_phone_account_hint','admin_order_phone','create_admin_phone_order','create_admin_guest_phone_order',
         'phone_order_owner','phone_account_hint','order_contact_phone','dz_mobile','admin_customer_suggestions','create_admin_selected_order')
       and (has_function_privilege('anon',oid,'execute')
         or has_function_privilege('authenticated',oid,'execute'))`);
