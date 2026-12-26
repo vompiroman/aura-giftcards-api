@@ -5,7 +5,7 @@ import { supabaseAdmin } from "../lib/supabase";
 import { fetchSlickPayInvoice } from "../lib/slickpay";
 import { fulfillVerifiedPayment } from "../lib/paymentFulfillment";
 
-export const transferColumns = "payment_confirmation_source, payment_confirmed_at, payment_provider_status, slickpay_invoice_id";
+export const transferColumns = "payment_confirmation_source, payment_confirmed_at, baridimob_received_on, payment_provider_status, slickpay_invoice_id";
 
 type Order = {
   status: string; payment_status: string; amount: number;
@@ -22,7 +22,16 @@ export function canConfirmTransfer(order: Order) {
 }
 
 export async function confirmBaridiMob(req: AuthedRequest, res: Response) {
-  const { order_id, amount, reference, verified } = req.body ?? {};
+  const { order_id, amount, reference, verified, received_on } = req.body ?? {};
+  // Old clients omit the date. The existing RPC defaults to today in Algiers.
+  if (received_on !== undefined) {
+    const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Algiers" }).format(new Date());
+    if (typeof received_on !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(received_on)
+        || received_on < "0001-01-01" || received_on > today || !Number.isFinite(Date.parse(received_on))
+        || new Date(received_on).toISOString().slice(0, 10) !== received_on) {
+      return res.status(400).json({ error: "Date de réception invalide ou future." });
+    }
+  }
   if (typeof order_id !== "string" || !/^ORD-[A-Za-z0-9-]{6,40}$/.test(order_id)
       || verified !== true || typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0
       || typeof reference !== "string" || !/^[a-zA-Z0-9 /_-]{4,80}$/.test(reference)) {
@@ -50,12 +59,17 @@ export async function confirmBaridiMob(req: AuthedRequest, res: Response) {
       }
     }
 
-    const { data, error: paymentError } = await supabaseAdmin.rpc("confirm_baridimob_payment", {
+    const procedure = received_on === undefined ? "confirm_baridimob_payment" : "confirm_dated_baridimob_payment";
+    const { data, error: paymentError } = await supabaseAdmin.rpc(procedure, {
+      ...(received_on !== undefined && { p_received_on: received_on }),
       p_order_id: order_id, p_amount: amount, p_admin: req.adminUserId,
       p_reference_hash: createHash("sha256").update(normalized).digest("hex"),
       p_invoice_id: order.slickpay_invoice_id,
     });
     if (paymentError || !data) throw paymentError;
+    if (data.result === "invalid_date") {
+      return res.status(400).json({ error: "Date de réception invalide ou future." });
+    }
     if (data.result === "duplicate") {
       return res.status(409).json({ error: "Cette référence de virement a déjà été utilisée." });
     }

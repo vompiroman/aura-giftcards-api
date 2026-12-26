@@ -157,6 +157,7 @@ export async function openPaymentDatabase(entry: string) {
     "supabase/migrations/20261226175938_admin_customer_suggestions.sql",
     "supabase/migrations/20261226181601_admin_guest_phone_order.sql",
     "supabase/migrations/20261226182918_link_guest_orders.sql",
+    "supabase/migrations/20261226183607_baridimob_received_date.sql",
   ];
   try {
     await db.exec("create schema cron; create function cron.schedule(text,text,text) returns bigint language sql as 'select 1::bigint'");

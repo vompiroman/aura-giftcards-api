@@ -106,6 +106,7 @@ export function buildAdminOrdersCsv(orders: Array<Record<string, any>>, now = ne
     "Date expiration abonnement",
     "Suivi",
     "Action recommandée",
+    "Date de réception BaridiMob",
   ];
   const rows: string[][] = [headers];
 
@@ -131,6 +132,7 @@ export function buildAdminOrdersCsv(orders: Array<Record<string, any>>, now = ne
         followUp.expiresAt,
         followUp.label,
         followUp.action,
+        order.baridimob_received_on || "",
       ].map((value) => String(value ?? "")));
     }
   }

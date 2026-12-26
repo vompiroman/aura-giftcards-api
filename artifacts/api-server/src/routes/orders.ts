@@ -709,7 +709,7 @@ router.get("/admin/orders-export.csv", orderReadLimiter, requireAdmin, async (re
     for (let offset = 0; offset < maxRows; offset += pageSize) {
       const { data, error } = await supabaseAdmin
         .from("orders")
-        .select("order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at")
+        .select("order_id, assigned_email, customer_whatsapp, amount, status, payment_status, items, created_at, expires_at, activated_at, baridimob_received_on")
         .order("created_at", { ascending: false })
         .range(offset, offset + pageSize - 1);
       if (error) {
