@@ -825,6 +825,26 @@ router.post("/admin/phone-order", requireAdmin, async (req: AuthedRequest, res):
   }
 });
 
+router.post("/admin/link-guest-orders", requireAdmin, customerLookupLimiter, async (req: AuthedRequest, res): Promise<any> => {
+  res.setHeader("Cache-Control", "private, no-store");
+  const match = req.body?.match;
+  if (!req.adminUserId || req.body?.confirmed !== true || !match || !adminPhone(match.phone)
+      || typeof match.customer_user_id !== "string" || !customerIdPattern.test(match.customer_user_id)
+      || typeof match.email !== "string" || !Array.isArray(match.order_ids) || !match.order_ids.length) {
+    return res.status(400).json({ error: "Sélection invalide." });
+  }
+  try {
+    const { data, error } = await supabaseAdmin.rpc("admin_link_guest_orders", {
+      p_admin: req.adminUserId, p_match: match,
+    });
+    if (error) throw error;
+    if (data?.result !== "linked") return res.status(409).json({ error: "La correspondance a changé." });
+    return res.json({ linked: data.count });
+  } catch {
+    return res.status(503).json({ error: "Rattachement non confirmé." });
+  }
+});
+
 router.get("/admin/all-orders", requireAdmin, listAdminOrders);
 router.post("/admin/orders-by-phone", requireAdmin, listAdminOrders);
 router.post("/admin/orders-by-customer", requireAdmin, listAdminOrders);
@@ -915,7 +935,19 @@ async function listAdminOrders(req: Request, res: Response): Promise<any> {
       if (hint.error) throw hint.error;
       creation = { phone, email: hint.data || "", offers: PRICES };
     }
-    res.json({ creation, orders: (data || []).map((order: any) => {
+    // Show pending matches before pagination, including on a new account with no orders yet.
+    let guest_matches: unknown[] | null | undefined;
+    if (req.query.matches === "1" && page === 1 && !search && !service && !rawStatusFilter && !dateFrom && !dateTo) {
+      try {
+        const matches = await supabaseAdmin.rpc("admin_guest_order_matches", {
+          p_phone: phone || null, p_customer: owner || null,
+        });
+        guest_matches = !matches.error && Array.isArray(matches.data) ? matches.data : null;
+      } catch {
+        guest_matches = null;
+      }
+    }
+    res.json({ creation, guest_matches, orders: (data || []).map((order: any) => {
       const adminItems = adminOrderItems(order.items);
       const { slickpay_invoice_id, payment_provider_status, payment_confirmed_at, ...display } = order;
       return {
