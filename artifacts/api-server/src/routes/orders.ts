@@ -928,12 +928,17 @@ async function listAdminOrders(req: Request, res: Response): Promise<any> {
     }
 
     let creation;
-    if (owner && count === 0 && page === 1) {
+    if (owner && page === 1) {
       creation = { customer_user_id: owner, offers: PRICES };
-    } else if (phone && count === 0 && page === 1) {
-      const hint = await supabaseAdmin.rpc("admin_phone_account_hint", { p_phone: phone });
-      if (hint.error) throw hint.error;
-      creation = { phone, email: hint.data || "", offers: PRICES };
+    } else if (phone && page === 1) {
+      // History is not proof of ownership. Only prefill a unique, matching profile.
+      const [hint, matches] = await Promise.all([
+        supabaseAdmin.rpc("admin_phone_account_hint", { p_phone: phone }),
+        supabaseAdmin.rpc("admin_customer_suggestions", { p_prefix: phone, p_is_phone: true }),
+      ]);
+      const contacts = !matches.error && Array.isArray(matches.data) ? matches.data : [];
+      const unique = !hint.error && contacts.length === 1 && contacts[0].email === hint.data?.trim().toLowerCase();
+      creation = { phone, email: unique ? contacts[0].email : "", multiple_accounts: contacts.length > 1, offers: PRICES };
     }
     // Show pending matches before pagination, including on a new account with no orders yet.
     let guest_matches: unknown[] | null | undefined;
