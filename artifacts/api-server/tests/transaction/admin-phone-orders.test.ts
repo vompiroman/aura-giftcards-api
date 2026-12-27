@@ -62,7 +62,7 @@ describe("Commandes par téléphone", () => {
     expect(rows.rows).toEqual([{ customer_user_id: owner, customer_whatsapp: phone, payment_status: "unpaid", amount: 600, order_id: created.order_id }]);
     for (const value of ["0555123456", "555123456", "+213 5 55 12 34 56", "00213555123456"]) {
       const found = await search(value).expect(200);
-      expect(found.body.creation).toBeUndefined();
+      expect(found.body.creation).toMatchObject({ phone, email, offers: { [body.offer]: 600 } });
       expect(found.body.orders).toMatchObject([{ order_id: created.order_id, can_confirm_baridimob: true }]);
     }
     expect((await db.query("select actor_user_id,action from audit_logs")).rows)
@@ -264,7 +264,17 @@ describe("Commandes par téléphone", () => {
     expect((await byAccount(owner).expect(200)).body.creation.customer_user_id).toBe(owner);
     await create({ customer_user_id: owner }).expect(201);
     expect((await byAccount(admin).expect(200)).body.total).toBe(0);
-    expect((await byAccount(owner).expect(200)).body.orders).toMatchObject([{ assigned_email: email }]);
+    const history = (await byAccount(owner).expect(200)).body;
+    expect(history.orders).toMatchObject([{ assigned_email: email }]);
+    expect(history.creation).toMatchObject({ customer_user_id: owner, offers: { [body.offer]: 600 } });
+    await create({ customer_user_id: owner }).expect(409);
+    await db.exec("update orders set status='completed', payment_status='paid'");
+    const shared = (await search().expect(200)).body;
+    expect(shared.total).toBe(1);
+    expect(shared.creation).toMatchObject({ phone, email: "", multiple_accounts: true });
+    await create({ customer_user_id: owner }).expect(201);
+    expect((await byAccount(owner).expect(200)).body.total).toBe(2);
+    expect((await byAccount(admin).expect(200)).body.total).toBe(0);
     await db.exec("insert into auth.users(id,email,email_confirmed_at) select gen_random_uuid(),'client'||g||'@example.invalid',now() from generate_series(3,10) g");
     expect(await suggest("cli")).toHaveLength(6);
   });
