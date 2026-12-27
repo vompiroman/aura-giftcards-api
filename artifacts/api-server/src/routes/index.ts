@@ -10,6 +10,7 @@ import adminDashboardRouter from "./adminDashboard";
 import clientDiagnosticsRouter from "./clientDiagnostics";
 import partnersRouter from "./partners";
 import checkoutFunnelRouter from "./checkoutFunnel";
+import reviewsRouter from "./reviews";
 
 const router: IRouter = Router();
 
@@ -23,6 +24,7 @@ router.use(authRouter);
 router.use(ordersRouter);
 router.use(adminRouter);
 router.use(promosRouter);
+router.use(reviewsRouter);
 router.use(adminDashboardRouter);
 
 export default router;
