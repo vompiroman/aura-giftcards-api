@@ -11,7 +11,7 @@ it("keeps reviews private, single per customer and bounded", async () => {
       create role anon; create role authenticated; create role service_role bypassrls;
       create schema auth; create table auth.users (id uuid primary key);
       insert into auth.users values ('${a}'), ('${b}');`);
-    await db.exec(await readFile(new URL("../../../../supabase/migrations/20261227140000_customer_reviews.sql", import.meta.url), "utf8"));
+    await db.exec(await readFile(new URL("../../../../supabase/migrations/20261227144714_customer_reviews.sql", import.meta.url), "utf8"));
     await db.exec("grant usage on schema public to anon, authenticated, service_role; set role service_role;");
     const add = (user: string, rating = 5, comment = "Très bien", service = "netflix") => db.query(
       "insert into public.customer_reviews (user_id,order_id,service,display_name,rating,comment) values ($1,'ORD-1',$4,'Amine',$2,$3) returning status",
