@@ -3,7 +3,7 @@ import { fulfillVerifiedPayment, type PayableOrder } from "../lib/paymentFulfill
 import { PARTNER_SCHEMA_READY } from "../config/partnerTiers";
 
 const WAITING_ORDER_LIMIT = 100;
-const ORDER_COLUMNS = "order_id, assigned_email, customer_user_id, amount, status, payment_status, promo_code_id, renewal_order_id, items, created_at, payment_confirmation_source";
+const ORDER_COLUMNS = "order_id, assigned_email, customer_user_id, amount, status, payment_status, promo_code_id, renewal_order_id, items, created_at, payment_confirmation_source, subscription_starts_on, expires_at";
 
 interface StockFulfillmentLogger {
   warn?: (details: unknown, message?: string) => void;
@@ -63,6 +63,8 @@ export async function fulfillPaidOrdersWaitingForStock(
   for (const order of orders) {
     const required = netflixQuantity(order.items);
     if (required === 0) continue;
+    // A dated transfer whose period is over must not consume current stock.
+    if (order.subscription_starts_on && order.expires_at && Date.parse(order.expires_at) <= Date.now()) continue;
 
     try {
       const assigned = await assignedNetflixQuantity(order.order_id);

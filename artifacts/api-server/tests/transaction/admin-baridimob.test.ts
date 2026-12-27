@@ -15,6 +15,7 @@ vi.mock("../../src/lib/slickpay", () => ({ fetchSlickPayInvoice: mocks.fetchInvo
 vi.mock("../../src/lib/notifyAdmin", () => ({ notifyAdmin: mocks.notify }));
 import app from "../../src/app";
 import { observeSlickPayPayment } from "../../src/lib/slickpayObservation";
+import { fulfillPaidOrdersWaitingForStock } from "../../src/jobs/stockFulfillment";
 
 const admin = "52059994-9e29-4cb1-a2f3-82b556180ac7";
 const endpoint = "/api/admin/confirm-baridimob";
@@ -224,6 +225,33 @@ describe("Virement BaridiMob en administration", () => {
     const stored = (await db.query("select subscription_starts_on::text as start, (expires_at at time zone 'Africa/Algiers')=(subscription_starts_on + interval '1 month') as synced from orders where payment_status='paid'")).rows;
     expect(stored).toEqual([{ start: received_on, synced: true }]);
     expect((await db.query("select assigned_order_id from inventory where is_used")).rows).toEqual([{ assigned_order_id: body.order_id }]);
+  });
+
+  it("garde l’échéance du virement quand le stock arrive après la confirmation", async () => {
+    const { fulfillVerifiedPayment } = await vi.importActual<typeof import("../../src/lib/paymentFulfillment")>("../../src/lib/paymentFulfillment");
+    const received_on = new Date(Date.now()-3*86400000).toISOString().slice(0,10);
+    await confirm({received_on}).expect(200);
+    const read = async () => (await db.query("select status, subscription_starts_on::text as start, expires_at from orders where order_id=$1", [body.order_id])).rows[0];
+    const waiting = await read();
+    expect(waiting).toMatchObject({ status: "pending", start: received_on });
+
+    mocks.fulfill.mockImplementationOnce(fulfillVerifiedPayment);
+    await db.exec("insert into inventory(service, is_used, profile_name) values ('Netflix', false, 'Test')");
+    expect(await fulfillPaidOrdersWaitingForStock()).toMatchObject({ fulfilled: 1, errors: 0 });
+
+    expect(await read()).toEqual({ ...waiting, status: "active" });
+  });
+
+  it("ne consomme pas le nouveau stock pour une période déjà terminée", async () => {
+    const { fulfillVerifiedPayment } = await vi.importActual<typeof import("../../src/lib/paymentFulfillment")>("../../src/lib/paymentFulfillment");
+    await confirm({received_on: "2025-01-31"}).expect(200);
+    mocks.fulfill.mockImplementationOnce(fulfillVerifiedPayment);
+    await db.exec("insert into inventory(service, is_used, profile_name) values ('Netflix', false, 'Test')");
+
+    await fulfillPaidOrdersWaitingForStock();
+
+    expect((await db.query("select status from orders where order_id=$1", [body.order_id])).rows).toEqual([{ status: "pending" }]);
+    expect((await db.query("select is_used from inventory")).rows).toEqual([{ is_used: false }]);
   });
 
   it("distingue un incident de livraison d’un échec de confirmation", async () => {
